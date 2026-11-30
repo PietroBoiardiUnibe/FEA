@@ -223,7 +223,9 @@ def main():
     ap.add_argument("--friction",type=float,default=cfg.FRICTION,help="Coulomb friction coefficient (0 = frictionless, the default)")
     ap.add_argument("--ramp",type=float,default=cfg.T_RAMP,help="smooth-step ramp duration in s (rate-sensitivity runs)")
     ap.add_argument("--tag",default="",help="variant label: deploy_<level>_<tag>")
+    ap.add_argument("--k_scale",type=float,default=1.0,help="support-spring stiffness scale (sensitivity 0.1 / 10); 1 = frozen cfg.SUPPORT_K")
     ap.add_argument("--full",action="store_true",help="full device of 02b:device_full/cuff.vtp + compliant anchors (default: pilot cuff only, device/expander.vtp)")
+    ap.add_argument("--device_full", default="device_full",help="02b output folder (device_full = frozen replica; device_full_<device> = 02b --device)")
     ap.add_argument("--contact", default=cfg.CUFF_WALL_CONTACT,choices=("bonded","hard"), help="cuff-wall contact: bonded (no separation + rough) or hard (separation allowed, Coulomb --friction); anchors: always hard")
     ap.add_argument("--penalty", type=float, default=1.0, help="scale factor of the default general-contact penalty stiffness (sensitivity: 0.1 / 10)")
     ap.add_argument("--device_dir",default="device",help="cuff-only runs: runs/<id>/<device_dir>/expander.vtp (e.g. device_mec)")
@@ -236,9 +238,9 @@ def main():
     assert a.friction>=0, "friction coefficient must be >=0 (it applies to every non-bonded contact: anchors always, skirt-wall only when --contact hard)"
     
     run=cfg.RUNS/a.id
-    device=run/"device_full"/"cuff.vtp" if a.full else run/a.device_dir/"expander.vtp"
+    device=run/a.device_full/"cuff.vtp" if a.full else run/a.device_dir/"expander.vtp"
     dev_rec=json.loads((device.parent/("device_full.json" if a.full else "device.json")).read_text())   # the device record: size, axis rule, axis offset
-    anchors=run/"device_full"/"anchors_beam.npz" if a.full else None
+    anchors=run/a.device_full/"anchors_beam.npz" if a.full else None
     suffix=f"_{a.tag}" if a.tag else ""
     name=f"{a.id}_{a.level}{suffix}"
     out=run/f"deploy_{a.level}{suffix}"
@@ -345,7 +347,7 @@ def main():
         if cfg.SUPPORT_MODE=="normal_graded":
             d_ring=cKDTree(X[pd["tv_annulus"]==1]).query(X10[ids])[0] #distance of each outer node to the TV ring
             weight=grade(d_ring,cfg.SUPPORT_D_ON,cfg.SUPPORT_RAMP)
-        blocks,n_spr,k_tot=support_blocks(X10,ids,A,N,weight,cfg.SUPPORT_K)
+        blocks,n_spr,k_tot=support_blocks(X10,ids,A,N,weight,cfg.SUPPORT_K*a.k_scale)
         w+=blocks
         print(f"support '{cfg.SUPPORT_MODE}': {len(ids):,} outer midside nodes, {n_spr:,} with a spring, total stiffness {k_tot:,.0f} N/mm")
     n_total=len(X10)+len(E) + n_spr +n_anc
@@ -371,19 +373,19 @@ def main():
     w+=["*CONTACT","*CONTACT INCLUSIONS"]+pairs+["*CONTACT PROPERTY ASSIGNMENT", ", , CPROP"]+(["EXP_SURF, WALL_INNER, CPROP_BOND"] if a.contact=="bonded" else [])
     if a.penalty!=1.0: # penalty stiffness of every contact pair scaled (abaqus defaults to 1, chosen from the underlying element stiffness)
         w+=["*CONTACT CONTROLS ASSIGNMENT, TYPE= SCALE PENALTY", f", , {a.penalty:g}"]
-    w+=["*OUTPUT, FIELD, NUMBER INTERVAL=30", "*NODE OUTPUT", "U,UR,RF" if root_bc else "U,RF","*CONTACT OUTPUT, GENERAL CONTACT","CSTRESS,CDISP"]
-    w+=[f"*OUTPUT, FIELD, NUMBER INTERVAL={cfg.ELEM_OUT_INTERVAL}","*ELEMENT OUTPUT, ELSET=WALL","ESEDEN,EVOL,S,LE"]#wall tensors and energy density being stored
+    w+=["*OUTPUT, FIELD, NUMBER INTERVAL=30", "*NODE OUTPUT", "U,UR,RF" if root_bc else "U,RF","*CONTACT OUTPUT, GENERAL CONTACT","CSTRESS,CDISP,CFORCE"]
+    w+=[f"*OUTPUT, FIELD, NUMBER INTERVAL={cfg.ELEM_OUT_INTERVAL}","*ELEMENT OUTPUT, ELSET=WALL","ESEDEN,EVOL,S,LE,ELASE,EMSF"]#wall tensors and energy density being stored
     w += ["*OUTPUT, HISTORY, TIME INTERVAL=" + f"{t_total / 150:g}", "*ENERGY OUTPUT", "ALLKE, ALLIE, ALLAE, ALLVD, ALLWK, ETOTAL",
-          "*ENERGY OUTPUT, ELSET=WALL", "ALLKE, ALLIE, ALLAE, ALLVD"] +(["*ENERGY OUTPUT,ELSET=ANC_B","ALLKE,ALLIE,ALLVD"] if root_bc else [])
+          "*ENERGY OUTPUT, ELSET=WALL", "ALLKE, ALLIE, ALLAE, ALLVD"] +(["*ENERGY OUTPUT,ELSET=ANC_B","ALLKE,ALLIE,ALLVD"] if root_bc else []) + ["*CONTACT OUTPUT, SURFACE=WALL_INNER","CFN,CAREA"]
     w+=["*END STEP"]
     (out / f"{name}.inp").write_text("\n".join(w) + "\n")
 
     #what the post processing needs to know about input
     info = {"id": a.id, "level": a.level, "name": name, "fea_repo": git_hash(cfg.SCRIPTS), "shape_repo": git_hash(cfg.SHAPE_SCRIPTS),
             "n_corner_nodes": len(X), "n_nodes": len(X10), "n_tets": len(T), "n_lid_nodes": int(lid.sum()), "n_expander_nodes": len(E),
-            "n_springs": n_spr, "support": {"mode": cfg.SUPPORT_MODE, "k_area": cfg.SUPPORT_K, "d_on": cfg.SUPPORT_D_ON, "ramp": cfg.SUPPORT_RAMP, "total_N_per_mm": k_tot},
+            "n_springs": n_spr, "support": {"mode": cfg.SUPPORT_MODE, "k_area": cfg.SUPPORT_K*a.k_scale,"k_scale":a.k_scale, "d_on": cfg.SUPPORT_D_ON, "ramp": cfg.SUPPORT_RAMP, "total_N_per_mm": k_tot},
             "material": {"model": mat["law"], "name": mat["name"], "params": {k: v for k, v in mat.items() if k not in ("law", "name")}, "E_MPa": None if a.mat else a.E, "nu": None if a.mat else cfg.NU, "C10": C10, "D1": D1, "assumed": True, "annulus_band": dict(bmat, band_mm=cfg.ANNULUS_BAND_MM, n_tets=int(band.sum())) if band.any() else None},
-            "time": {"ramp_s": ramp, "hold_s": hold, "dt_target_s": dt,"time_scale":s_t}, "friction": a.friction,"penalty_scale":a.penalty,"element_output":{"keys":"ESEDEN,EVOL,S,LE","interval":cfg.ELEM_OUT_INTERVAL},"tag":a.tag, "expander_node0": EXP_NODE0,
+            "time": {"ramp_s": ramp, "hold_s": hold, "dt_target_s": dt,"time_scale":s_t}, "friction": a.friction,"penalty_scale":a.penalty,"element_output":{"keys":"ESEDEN,EVOL,S,LE,ELASE,EMSF","interval":cfg.ELEM_OUT_INTERVAL},"tag":a.tag, "expander_node0": EXP_NODE0,
             "device":str(device),"anchors":str(anchors or ""), "cuff_wall_contact": a.contact,"axis_rule":dev_rec.get("axis_rule","mec"),"axis_offset_e1e2_mm":dev_rec.get("axis_offset_e1e2_mm",[0.0,0.0]),
             "n_device_nodes":len(E)+n_anc,
             "anchor_model":{"E_eff_MPa":cfg.ANCHOR_E_EFF,"nu":cfg.ANCHOR_NU,"alpha":cfg.ANCHOR_ALPHA,"density":cfg.NITI_DENSITY} if anchors else None}
