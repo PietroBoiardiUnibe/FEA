@@ -51,12 +51,14 @@ def per_element(lab,dat):
 labels=np.array([n.label for n in inst.nodes], dtype=np.int64);order=np.argsort(labels);labels=labels[order]
 res["labels"] = labels; res["X0"] = np.array([n.coordinates for n in inst.nodes])[order]
 idx = dict((int(l), i) for i, l in enumerate(labels))
-res["wall_nodes"]=nodes_of_elset("WALL"); res["anc_nodes"]=nodes_of_elset("ANC_B")
+ES,NS=inst.elementSets.keys(), inst.nodeSets.keys(); empty=np.zeros(0,np.int64)
+res["wall_nodes"]=nodes_of_elset("WALL") if "WALL" in ES else empty; res["anc_nodes"]=nodes_of_elset("ANC_B") if "ANC_B" in ES else empty
 for key, nm in (("frame","DFRAME"),("skirt","DSKIRT"),("skin","DSKIN")):
-    res[key + "_el"], res[key + "_conn"] = elset(nm); res[key + "_nodes"] = np.unique(res[key + "_conn"])
-res["plate_rp"]=np.array(sorted(int(n.label) for n in inst.nodeSets["DPLRP"].nodes),dtype=np.int64)
-res["drp"] = np.array([int(n.label) for n in inst.nodeSets["DRP"].nodes], dtype=np.int64)
-rp_rows = np.array([idx[int(l)] for l in np.concatenate([res["plate_rp"], res["drp"]])])
+    if nm in ES:
+        res[key + "_el"], res[key + "_conn"] = elset(nm); res[key + "_nodes"] = np.unique(res[key + "_conn"])
+res["plate_rp"]=np.array(sorted(int(n.label) for n in inst.nodeSets["DPLRP"].nodes),dtype=np.int64) if "DPLRP" in NS else empty
+res["drp"] = np.array([int(n.label) for n in inst.nodeSets["DRP"].nodes], dtype=np.int64) if "DRP" in NS else empty
+rp_rows = np.array([idx[int(l)] for l in np.concatenate([res["plate_rp"], res["drp"]])], dtype=np.int64)
 
 # frames on total time axis
 frames, t0=[],0.0
@@ -71,11 +73,11 @@ U=np.zeros((len(frames),len(labels),3),np.float32); RF=np.zeros((len(frames),len
 CP,CO,CN=[],[],[]
 E=dict((k,[]) for k in ("ESEDEN","EVOL","S","LE","ELASE","EMSF")); Et,Dt=[],[]
 D=dict((k,[]) for k in ("frame_LEmax","frame_Smises","frame_ELASE","frame_EMSF","skirt_LEmax","skirt_Smises","skirt_EMSF"))
-wall_set,frame_set,skirt_set=inst.elementSets["WALL"],inst.elementSets["DFRAME"],inst.elementSets["DSKIRT"]
+wall_set,frame_set,skirt_set=[inst.elementSets[nm] if nm in ES else None for nm in ("WALL","DFRAME","DSKIRT")]
 for k, (si, t, fr) in enumerate(frames):
     fo = fr.fieldOutputs
     l, d = blocks(fo["U"]); U[k, [idx[int(x)] for x in l]] = d[:, :3]
-    if "RF" in fo.keys():
+    if "RF" in fo.keys() and len(rp_rows):
         l, d = blocks(fo["RF"]); m = dict((int(a), i) for i, a in enumerate(l))
         RF[k] = np.array([d[m[int(labels[r])], :3] if int(labels[r]) in m else np.zeros(3) for r in rp_rows])
     for store, prefix, vec in ((CP, "CPRESS", False), (CO, "COPEN", False), (CN, "CNORMF", True)):
@@ -84,19 +86,21 @@ for k, (si, t, fr) in enumerate(frames):
             l, d = blocks(fo[keys[0]]); d = d[:, :3] if vec else d[:, 0]
             ok = np.all(np.abs(d) < SENT, axis=1) if vec else np.abs(d) < SENT
             store.append((k, l[ok], d[ok]))
-    if "ESEDEN" in fo.keys():                                                # wall element output frames
+    if "ESEDEN" in fo.keys() and wall_set is not None:                                                # wall element output frames
         Et.append(t)
         for key in E:
             if key in fo.keys():
                 lab, v = per_element(*blocks(fo[key].getSubset(region=wall_set), nodal=False)); E[key].append(v); res["elem_labels"] = lab
-    if "LE" in fo.keys() and len(fo["LE"].getSubset(region=frame_set).values):   # device element output frames
+    if frame_set is not None and "LE" in fo.keys() and len(fo["LE"].getSubset(region=frame_set).values):   # device element output frames
+        if setx is None:
+            continue
         Dt.append(t)
         for key, var, setx, inv in (("frame_LEmax", "LE", frame_set, MAX_PRINCIPAL), ("frame_Smises", "S", frame_set, MISES),
                                      ("skirt_LEmax", "LE", skirt_set, MAX_PRINCIPAL), ("skirt_Smises", "S", skirt_set, MISES)):
             lab, v = per_element(*blocks(fo[var].getSubset(region=setx).getScalarField(invariant=inv), nodal=False)); D[key].append(v[:, 0])
             res[key.split("_")[0] + "_field_el"] = lab
         for key, var, setx in (("frame_ELASE", "ELASE", frame_set), ("frame_EMSF", "EMSF", frame_set), ("skirt_EMSF", "EMSF", skirt_set)):
-            if var in fo.keys():
+            if var in fo.keys() and setx is not None:
                 lab, v = per_element(*blocks(fo[var].getSubset(region=setx), nodal=False)); D[key].append(v[:, 0])
 res["U"] = U; res["RF_rp"]=RF
 for store, name, vec in ((CP, "cpress", False), (CO, "copen", False), (CN, "cnormf", True)):
