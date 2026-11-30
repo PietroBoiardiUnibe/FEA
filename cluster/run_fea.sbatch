@@ -4,9 +4,9 @@
 #SBATCH --qos=job_gratis
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem-per-cpu=2G
-#SBATCH --time=24:00:00
+#SBATCH --cpus-per-task=4
+#SBATCH --mem-per-cpu=16G
+#SBATCH --time=48:00:00
 #SBATCH --output=%x_%j.slurm.log
 # One Abaqus/Explicit job + extraction to npz.  Usage (from the run folder):
 #   sbatch --job-name=<job> ~/fea/jobs/run_fea.sbatch <job> <extractor.py>
@@ -18,7 +18,7 @@ echo "$(date '+%F %T') start $JOB on $SLURM_CPUS_PER_TASK cpus ($(hostname))"
 for i in $(seq 1 120); do                                   # licence retry: tokens are shared (pool 98), wait 2 min, max 4 h
   rm -f "$JOB.lck"
   abaqus job="$JOB" cpus="$SLURM_CPUS_PER_TASK" mp_mode=threads scratch="$TMPDIR" interactive ask_delete=OFF > "${JOB}_abaqus.log" 2>&1
-  if grep -qiE "license.*not available|cannot connect to license|licensing error|unable to check out|unable to get license" "${JOB}_abaqus.log"; then
+  if grep -qiE "license.*not available|cannot connect to license|licensing error|unable to check out|unable to get license|error checking out" "${JOB}_abaqus.log"; then
     echo "$(date '+%F %T') licence busy, retry $i"; sleep 120
   else
     break
