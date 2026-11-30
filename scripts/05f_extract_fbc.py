@@ -92,11 +92,11 @@ for k, (si, t, fr) in enumerate(frames):
             if key in fo.keys():
                 lab, v = per_element(*blocks(fo[key].getSubset(region=wall_set), nodal=False)); E[key].append(v); res["elem_labels"] = lab
     if frame_set is not None and "LE" in fo.keys() and len(fo["LE"].getSubset(region=frame_set).values):   # device element output frames
-        if setx is None:
-            continue
         Dt.append(t)
         for key, var, setx, inv in (("frame_LEmax", "LE", frame_set, MAX_PRINCIPAL), ("frame_Smises", "S", frame_set, MISES),
                                      ("skirt_LEmax", "LE", skirt_set, MAX_PRINCIPAL), ("skirt_Smises", "S", skirt_set, MISES)):
+            if setx is None:
+                continue
             lab, v = per_element(*blocks(fo[var].getSubset(region=setx).getScalarField(invariant=inv), nodal=False)); D[key].append(v[:, 0])
             res[key.split("_")[0] + "_field_el"] = lab
         for key, var, setx in (("frame_ELASE", "ELASE", frame_set), ("frame_EMSF", "EMSF", frame_set), ("skirt_EMSF", "EMSF", skirt_set)):
