@@ -94,6 +94,7 @@ def main():
     ap.add_argument("--device",default=cfg.DEVICE);ap.add_argument("--mesh",default="frame_hex", help="02d mesh file stem in the device folder")
     ap.add_argument("--lam", type=float, default=cfg.CRIMP_LAMBDA_MAX, help="crimp ratio (device-calibrated; lower it only for a heart flagged by the clearance check)")
     ap.add_argument("--t_crimp",type=float,default=cfg.T_CRIMP);ap.add_argument("--dt_frame",type=float,default=cfg.DT_FRAME)
+    ap.add_argument("--mu_wall",type=float,default=0.0, help="friction coefficient on the frame-wall pair only (DSKIN_S-WALL_INNER); 0 = frozen frictionless")
     a=ap.parse_args()
     run=cfg.RUNS/a.id; name = f"{a.id}_{a.level}_{a.tag}"; dep = run / f"deploy_{a.level}_{a.tag}"; dev = cfg.DEVICES / a.device
     src, raw = dep / f"{name}.inp", dep / f"{name}_03full.inp"
@@ -101,11 +102,13 @@ def main():
         shutil.copyfile(src, raw)
     L = raw.read_text().split("\n"); info = json.loads((dep / f"{name}_info.json").read_text())
     assert info.get("anchors"), "03c needs the FULL-device input (03 --full)"
-    T = np.array(json.loads((run / "device_full" / "device_full.json").read_text())["device_to_world"]); Rm, tv = T[:3, :3], T[:3, 3]; Wd = lambda P: world(T, P)
+    dfull=run/(f"device_full_{a.device}" if (run / f"device_full_{a.device}").exists() else "device_full")  # 02b --device folder, else the frozen one
+    T=np.array(json.loads((dfull/"device_full.json").read_text())["device_to_world"]); Rm,tv=T[:3, :3], T[:3, 3]; Wd = lambda P: world(T, P)
     s = float(info["time"].get("time_scale", 1.0)); ramp, hold = float(info["time"]["ramp_s"]), float(info["time"]["hold_s"])
     model,anchor_bc,dt_vv=frozen_vv(L,info)
     model[1]=f"{name}: force controlled deployment (plate crimp + superelastic self-expansion of nitinol like struts of stents, meshed as solid {a.device}, anchors first as in clinical practice). mm t s MPa"
     M = np.load(dev / f"{a.mesh}.npz"); SK = np.load(dev / "skirt.npz"); X, H, part = M["X"], M["H"], M["part"]
+    PT=np.load(dev/"pattern.npz");ends=[str(e) for e in PT["tie_outer_ends"]] if "tie_outer_ends" in PT.files else ["top","bot"]  # tied outer end circles
     used = np.zeros(len(X), bool); used[H.ravel()] = True; ids = cfg.FORCEBC_IDS; F, S, K = ids["F"], ids["S"], ids["K"]
     span=dict(F=len(X),S=len(SK["Xs"]),K=len(SK["Xk"]))
     assert F + span["F"] < S and S + span["S"] < K and K + span["K"] < ids["C"] and ids["M"] + 70_000 < ids["RP"], \
@@ -126,10 +129,11 @@ def main():
         el=np.flatnonzero((part==p_) & np.isin(H,M[f"{pre}_seamL"]).any(1))
         w+=elset(f"DSEAML_{pre}", eid[el]) + [f"*SURFACE, TYPE=ELEMENT,NAME=DSEAML_{pre}_S", f"DSEAML_{pre},"]+ nset(f"DSEAM0_{pre}", M[f"{pre}_seam0"])
         w += [f"*SURFACE, TYPE=NODE, NAME=DSEAM0_{pre}_SL", f"DSEAM0_{pre}, 1."];  ties.append((f"DSEAM_{pre}", f"DSEAM0_{pre}_SL", f"DSEAML_{pre}_S", 0.05))
-    w+=["*SURFACE,TYPE=ELEMENT, NAME=DIN_ALL","DF_IN,","*SURFACE,TYPE=ELEMENT,NAME=DFR_ALL","DF_OUT,","DF_IN,"]
-    w += nset("DJTOP_O", M["o_top"]) + nset("DJBOT_O", M["o_bot"]) + nset("DTIPB", M["t_base"])
-    w+=["*SURFACE,TYPE=NODE,NAME=DJTOP_SL", "DJTOP_O, 1.", "*SURFACE, TYPE=NODE, NAME=DJBOT_SL", "DJBOT_O, 1.", "*SURFACE, TYPE=NODE, NAME=DTIPB_SL", "DTIPB, 1."]
-    ties+= [("DJTOP", "DJTOP_SL", "DIN_ALL", 0.6), ("DJBOT", "DJBOT_SL", "DIN_ALL", 0.6), ("DTIPB", "DTIPB_SL", "DFR_ALL", 0.6)]
+    for e in ends:
+        assert used[M[f"o_{e}"]].any(), f"outer '{e}' end has no nodes: check tie_outer_ends in pattern.npz"
+        w+=nset(f"DJ{e.upper()}_O", M[f"o_{e}"]) + [f"*SURFACE,TYPE=NODE,NAME=DJ{e.upper()}_SL",f"DJ{e.upper()}_O, 1."]
+    w+= nset("DTIPB", M["t_base"]) + ["*SURFACE, TYPE=NODE, NAME=DTIPB_SL", "DTIPB, 1."]
+    ties+= [(f"DJ{e.upper()}", f"DJ{e.upper()}_SL", "DIN_ALL", 0.6) for e in ends] + [("DTIPB", "DTIPB_SL", "DFR_ALL", 0.6)]
     # skirt (S4R PET) tied to the inner faces of the outer struts
     Xs, Qs, Xk, Qk = SK["Xs"], SK["Qs"], SK["Xk"], SK["Qk"]; pet = cfg.PET
     w += ["*NODE, NSET=DSKIRT_N"] + [f"{S + i + 1}, {f(x)}, {f(y)}, {f(z)}" for i, (x, y, z) in enumerate(Wd(Xs))]
@@ -143,7 +147,7 @@ def main():
     for tn, sl, ms, tol in ties:
         w += [f"*TIE, NAME={tn}, ADJUST=NO, POSITION TOLERANCE={tol:g}", f"{sl}, {ms}"]
     # ---------------- room skin driven by the untied outer-face strut nodes
-    tied = np.zeros(len(X), bool); tied[np.concatenate([M[k] for k in ("o_seam0", "o_seamL", "o_top", "o_bot", "i_seam0", "i_seamL", "i_top", "i_bot", "t_base")])] = True
+    tied=np.zeros(len(X),bool);tied[np.concatenate([M[k] for k in ("o_seam0", "o_seamL", "i_seam0", "i_seamL", "i_top", "i_bot", "t_base")+tuple(f"o_{e}" for e in ends)])]=True
     drv = np.array([v for v in M["o_fout"] if used[v] and not tied[v]])
     dk, jk = cKDTree(X[drv]).query(Xk, k=4); wk = 1.0 / np.maximum(dk, 1e-3); wk /= wk.sum(1, keepdims=True)
     w += ["*NODE, NSET=DSKIN_N"] + [f"{K + i + 1}, {f(x)}, {f(y)}, {f(z)}" for i, (x, y, z) in enumerate(Wd(Xk))]
@@ -225,13 +229,17 @@ def main():
             st += [f"{p}, {d_ + 1}, {d_ + 1}, {u[d_]:.6f}" for p, u in Up for d_ in range(3)]
         if pairs:
             st+=["*CONTACT","*CONTACT INCLUSIONS"]+pairs+["*CONTACT PROPERTY ASSIGNMENT",", , CPROP"]
+            if a.mu_wall>0 and "DSKIN_S,WALL_INNER" in pairs: #friction sentitivity for full device BC run, frame wall pair only
+                st+=["DSKIN_S,WALL_INNER,CPROP_MU"]
         st+=outs(Ts,k)+["*END STEP"]
+    if a.mu_wall >0: #same law as CPROP+Coulomb Friction
+        w+=["*SURFACE INTERACTION, NAME=CPROP_MU","*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD","*FRICTION",f"{a.mu_wall:g}"]
     src.write_text("\n".join(model + w + st) + "\n")
     n_nodes=count_nodes(model+w)
     info.update(bc="force", time=dict(info["time"], phases=dict(crimp=[0.0, t_cr], anchors=[0.0, ramp], release=[t1, t2], hold=[t2, t3]), total_s=t3),
                 forcebc=dict(device=a.device, mesh=a.mesh, mesh_qc=json.loads((dev / f"{a.mesh}_qc.json").read_text()), lam=lam, start_clearance_min_mm=clear_min, clear_mm=cfg.CRIMP_CLEAR, r0_plates=r0, open_lambda=cfg.OPEN_LAMBDA, plates=n,
                              t_crimp=t_cr, dt_frame=dtf, dt_vv=dt_vv, alpha_frame=cfg.NITI_ALPHA / s, time_scale=s, ids=ids, niti=cfg.NITI_SE, pet=cfg.PET,
-                             room_mm=cfg.NATIVE_LEAFLET_THICKNESS, n_hex=int(len(H)), n_frame_nodes=int(used.sum()), n_skin_drivers=int(len(drv)),
+                             room_mm=cfg.NATIVE_LEAFLET_THICKNESS, device_full=dfull.name,outer_tied_ends=ends,mu_Wall=a.mu_wall, n_hex=int(len(H)), n_frame_nodes=int(used.sum()), n_skin_drivers=int(len(drv)),
                              excluded_from_self_contact=int(excl.sum()), model_nodes_approx=n_nodes, pairs_step1=pairs1, pairs_step2=pairs2,
                              delivery="DRP: U3, UR1-3 held, U1-U2 free (distributing coupling to the paddle ends)", source_inp=raw.name))
     (dep / f"{name}_info.json").write_text(json.dumps(info, indent=1))
