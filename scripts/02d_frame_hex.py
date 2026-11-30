@@ -18,7 +18,7 @@ import numpy as np
 import fea_device as fd
 import fea_config as cfg
 
-def mesh_surface(struts, surf, prof,h,name):
+def mesh_surface(struts, surf, prof,h,name,jr):
     """gmsh 2-D all quad mesh of the strut pattern of one surface in its chart. Returns chart nodes, quads , R0, L, s_end"""
     R0=float(prof.r.max());L=2*np.pi*R0;s_end=float(prof.s[-1]);rs=prof.r_of_s
     gmsh.model.add(name);occ=gmsh.model.occ;shapes=[];junc=[]
@@ -39,7 +39,7 @@ def mesh_surface(struts, surf, prof,h,name):
             c2 = occ.addLine(pl[-1], pr[-1]); c4 = occ.addLine(pr[0], pl[0])
             shapes.append((2, occ.addPlaneSurface([occ.addCurveLoop([c1, c2, c3, c4])])))
         junc += [(x[0], y[0]), (x[-1], y[-1])]
-    junc = np.unique(np.round(np.array(junc), 3), axis=0); jr = cfg.HEX_JUNCTION_R
+    junc = np.unique(np.round(np.array(junc), 3), axis=0)
     for xj, yj in junc:
         for shift in (-L, 0.0, L):
             if -1 < xj + shift < L + 1:
@@ -146,18 +146,20 @@ def tip_hex(Pt,T,NL,nw,nseg,pkg):
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--device", default=cfg.DEVICE); ap.add_argument("--h",type=float,default=cfg.HEX_H); ap.add_argument("--nl",type=int,default=cfg.HEX_NL)
+    ap.add_argument("--device", default=cfg.DEVICE);ap.add_argument("--h",type=float,default=None,help="element size (default: pattern hex_h, else cfg.HEX_H)"); ap.add_argument("--nl",type=int,default=cfg.HEX_NL)
     ap.add_argument("--tag", default="", help="variant name (e.g. nl2): writes frame_hex_<tag>.npz")
     a = ap.parse_args(); dev = cfg.DEVICES / a.device; stem = "frame_hex" + (f"_{a.tag}" if a.tag else "")
     (outer, inner), struts, Pt = fd.load_pattern(dev / "pattern.npz")
     T, NL = float(Pt["T"]), a.nl; pkg = lambda P: fd.to_pkg(P, float(Pt["rot_deg"]), float(Pt["z_nat_to_pkg"]))
+    To,Ti=(float(Pt["T_surf"][0]), float(Pt["T_surf"][1])) if "T_surf" in Pt else (T,T) #thickness per frame
+    h=a.h if a.h else float(Pt.get("hex_h",cfg.HEX_H)); jr=float(Pt.get("junction_r",cfg.HEX_JUNCTION_R))
     gmsh.initialize(); gmsh.option.setNumber("General.Terminal",0)
-    xo,Qo,R0o,Lo,so,do=mesh_surface(struts,0,outer,a.h,"outer")
-    xi, Qi, R0i, Li, si, di = mesh_surface(struts, 1, inner, a.h, "inner")
+    xo,Qo,R0o,Lo,so,do=mesh_surface(struts,0,outer,h,"outer",jr)
+    xi, Qi, R0i, Li, si, di = mesh_surface(struts, 1, inner, h, "inner", jr)
     gmsh.finalize()
-    Xo,Ho,lo,no=extrude(xo,Qo,R0o,outer,T,NL,False,pkg)
-    Xi, Hi, li, ni = extrude(xi, Qi, R0i, inner, T, NL, True, pkg)
-    nseg = int(np.ceil(float(Pt["tip_len"]) / a.h)); Xt, Ht, tb, te = tip_hex(Pt, T, NL, 3, nseg, pkg)
+    Xo,Ho,lo,no=extrude(xo, Qo, R0o, outer, To, NL, False, pkg)
+    Xi, Hi, li, ni = extrude(xi, Qi, R0i, inner, Ti, NL, True, pkg)
+    nseg = int(np.ceil(float(Pt["tip_len"]) / h)); Xt, Ht, tb, te = tip_hex(Pt, Ti, NL, 3, nseg, pkg)
     X = np.vstack([Xo, Xi, Xt]); H = np.vstack([Ho, Hi + len(Xo), Ht + len(Xo) + len(Xi)])
     part = np.concatenate([np.zeros(len(Ho), int), np.ones(len(Hi), int), np.full(len(Ht), 2)])
     layer = np.concatenate([lo, li, np.zeros(len(Ht), int)])
@@ -171,13 +173,13 @@ def main():
     sj=fd.hex_scaled_jacobian(X,H); keep=sj>cfg.HEX_SJ_MIN;el=fd.hex_edges(X,H);
     asp=el.max(1)/el.min(1)
     H, part, layer, sjk, aspk = H[keep], part[keep], layer[keep], sj[keep], asp[keep]; used = np.zeros(len(X), bool); used[H.ravel()] = True
-    qc = dict(device=a.device, h=a.h, NL=NL, quads_dropped=dict(outer=do, inner=di), hex_total=int(len(sj)), hex_dropped=int((~keep).sum()),
+    qc = dict(device=a.device, h=h, junction_r=jr, T_outer=To, T_inner=Ti, NL=NL, quads_dropped=dict(outer=do, inner=di), hex_total=int(len(sj)), hex_dropped=int((~keep).sum()),
               hex=int(len(H)), nodes=int(used.sum()), hex_outer=int((part == 0).sum()), hex_inner=int((part == 1).sum()), hex_tips=int((part == 2).sum()),
               sj_min=float(sjk.min()), sj_p1=float(np.percentile(sjk, 1)), sj_lt_0p2=int((sjk < 0.2).sum()), sj_lt_0p3=int((sjk < 0.3).sum()),
               edge_mm=[float(el[keep].min()), float(np.median(el[keep])), float(el[keep].max())], aspect_max=float(aspk.max()), aspect_p99=float(np.percentile(aspk, 99)),
-              elements_across_width=float(0.70 / np.median(el[keep][:, :4])), layers_through_thickness=NL)
+              elements_across_width=float(np.median(Pt["st_W"]) / np.median(el[keep][:, :4])), layers_through_thickness=NL)
     qc["verdict"] = "PASS" if qc["hex_dropped"] < 0.005 * qc["hex_total"] and qc["sj_lt_0p2"] < 0.01 * qc["hex"] else "CHECK"
-    np.savez(dev / f"{stem}.npz", X=X, H=H, part=part, layer=layer, sj=sjk, NL=NL, h=a.h, T=T,
+    np.savez(dev / f"{stem}.npz", X=X, H=H, part=part, layer=layer, sj=sjk, NL=NL, h=h, T=T,T_surf=np.array([To,Ti]),
              o_seam0=so_["seam0"], o_seamL=so_["seamL"], o_top=so_["top"], o_bot=so_["bot"], o_fout=so_["fout"], o_fin=so_["fin"],
              i_seam0=si_["seam0"], i_seamL=si_["seamL"], i_top=si_["top"], i_bot=si_["bot"], i_fout=si_["fout"], i_fin=si_["fin"], t_base=tb, t_end=te)
     (dev / f"{stem}_qc.json").write_text(json.dumps(qc, indent=1))

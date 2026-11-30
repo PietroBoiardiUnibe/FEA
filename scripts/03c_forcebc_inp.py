@@ -65,5 +65,185 @@ def frozen_vv(L,info):
     dt_vv=float(next(l for l in L[i_step:i_bc] if l.startswith("*FIXED MASS SCALING")).split("DT=")[1].split(",")[0])
     return model, anchor_bc,dt_vv
 
+def start_clearance(Xc,T,W,A):
+    """Per crimped skin node: radial clearance(mm) to the wall W cells and final anchors A (points, radius) within +- 4 deg and +-0.75 mm (device frame)"""
+    Ti = np.linalg.inv(T); P = world(Ti, W); Ap = world(Ti, A["pts"]); th = lambda Q: np.degrees(np.arctan2(Q[:, 1], Q[:, 0]))
+    tk, rk = th(Xc), np.hypot(Xc[:, 0], Xc[:, 1]); out = np.full(len(Xc), np.inf)
+    for t_, r_, z_ in ((th(P), np.hypot(P[:, 0], P[:, 1]), P[:, 2]), (th(Ap), np.hypot(Ap[:, 0], Ap[:, 1]) - A["r"], Ap[:, 2])):
+        for i in range(len(Xc)):
+            m = (np.abs((t_ - tk[i] + 180) % 360 - 180) < EXCESS_DTH) & (np.abs(z_ - Xc[i, 2]) < EXCESS_DZ)
+            if m.any():
+                out[i] = min(out[i], r_[m].min() - rk[i])
+    return out
+
+
+def count_nodes(lines):
+    """Number of node definitions (data lines of every *NODE block) = what the licence node cap counts."""
+    n, on = 0, False
+    for l in lines:
+        if l.startswith("*"):
+            on = l.replace(" ", "").upper().startswith("*NODE,") or l.strip().upper() == "*NODE"
+        elif on and l.strip():
+            n += 1
+    return n
+
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--id",default="SYN_0001"); ap.add_argument("--level",default="L3");ap.add_argument("--tag",required=True)
+    ap.add_argument("--device",default=cfg.DEVICE);ap.add_argument("--mesh",default="frame_hex", help="02d mesh file stem in the device folder")
+    ap.add_argument("--lam", type=float, default=cfg.CRIMP_LAMBDA_MAX, help="crimp ratio (device-calibrated; lower it only for a heart flagged by the clearance check)")
+    ap.add_argument("--t_crimp",type=float,default=cfg.T_CRIMP);ap.add_argument("--dt_frame",type=float,default=cfg.DT_FRAME)
+    a=ap.parse_args()
+    run=cfg.RUNS/a.id; name = f"{a.id}_{a.level}_{a.tag}"; dep = run / f"deploy_{a.level}_{a.tag}"; dev = cfg.DEVICES / a.device
+    src, raw = dep / f"{name}.inp", dep / f"{name}_03full.inp"
+    if "*NODE, NSET=EXP_N" in src.read_text():                                 # fresh 03 output -> keep it as the V&V source
+        shutil.copyfile(src, raw)
+    L = raw.read_text().split("\n"); info = json.loads((dep / f"{name}_info.json").read_text())
+    assert info.get("anchors"), "03c needs the FULL-device input (03 --full)"
+    T = np.array(json.loads((run / "device_full" / "device_full.json").read_text())["device_to_world"]); Rm, tv = T[:3, :3], T[:3, 3]; Wd = lambda P: world(T, P)
+    s = float(info["time"].get("time_scale", 1.0)); ramp, hold = float(info["time"]["ramp_s"]), float(info["time"]["hold_s"])
+    model,anchor_bc,dt_vv=frozen_vv(L,info)
+    model[1]=f"{name}: force controlled deployment (plate crimp + superelastic self-expansion of nitinol like struts of stents, meshed as solid {a.device}, anchors first as in clinical practice). mm t s MPa"
+    M = np.load(dev / f"{a.mesh}.npz"); SK = np.load(dev / "skirt.npz"); X, H, part = M["X"], M["H"], M["part"]
+    used = np.zeros(len(X), bool); used[H.ravel()] = True; ids = cfg.FORCEBC_IDS; F, S, K = ids["F"], ids["S"], ids["K"]
+    span=dict(F=len(X),S=len(SK["Xs"]),K=len(SK["Xk"]))
+    assert F + span["F"] < S and S + span["S"] < K and K + span["K"] < ids["C"] and ids["M"] + 70_000 < ids["RP"], \
+        f"device label ranges overlap ({span}): widen cfg.FORCEBC_IDS"
+    nid = lambda v: F + np.asarray(v) + 1; eid = np.arange(len(H)) + F + 1; f = lambda v: f"{v:.6f}"
+    nset = lambda nm, v: block(f"*NSET, NSET={nm}", [int(F + i + 1) for i in v if used[i]])
+    elset = lambda nm, e: block(f"*ELSET, ELSET={nm}", e)
+    # frame: nodes are C3D8R superelastic nitinol struts
+    m=cfg.NITI_SE; Xw=Wd(X)
+    w=["*NODE, NSET=DFRAME_N"]+[f"{F + i + 1}, {f(x)}, {f(y)}, {f(z)}" for i, (x, y, z) in enumerate(Xw) if used[i]]
+    w+=["*ELEMENT, TYPE=C3D8R, ELSET=DFRAME"] + [f"{eid[i]}, " + ", ".join(str(F + v + 1) for v in H[i]) for i in range(len(H))]
+    w+=elset("DF_OUT", eid[part == 0]) + elset("DF_IN", eid[part == 1]) + elset("DF_TIP", eid[part == 2])
+    w += ["*SOLID SECTION, ELSET=DFRAME, MATERIAL=DNITI", ",", "*MATERIAL, NAME=DNITI", "*DENSITY", f"{cfg.NITI_DENSITY:g},", "*ELASTIC", f"{m['E_A']:g}, {m['nu_A']:g}",
+          "*SUPERELASTIC", f"{m['E_M']:g}, {m['nu_M']:g}, {m['eps_L']:g}, {m['sL_S']:g}, {m['sL_E']:g}, {m['sU_S']:g}, {m['sU_E']:g}, {m['sCL_S']:g}",
+          f"{m['T0']:g}, {m['dsdT_L']:g}, {m['dsdT_U']:g}, {m['epsV_L']:g}", f"*DAMPING, ALPHA={cfg.NITI_ALPHA / s:g}"]
+    ties=[]
+    for p_,pre in ((0,"o"),(1,"i")):
+        el=np.flatnonzero((part==p_) & np.isin(H,M[f"{pre}_seamL"]).any(1))
+        w+=elset(f"DSEAML_{pre}", eid[el]) + [f"*SURFACE, TYPE=ELEMENT,NAME=DSEAML_{pre}_S", f"DSEAML_{pre},"]+ nset(f"DSEAM0_{pre}", M[f"{pre}_seam0"])
+        w += [f"*SURFACE, TYPE=NODE, NAME=DSEAM0_{pre}_SL", f"DSEAM0_{pre}, 1."];  ties.append((f"DSEAM_{pre}", f"DSEAM0_{pre}_SL", f"DSEAML_{pre}_S", 0.05))
+    w+=["*SURFACE,TYPE=ELEMENT, NAME=DIN_ALL","DF_IN,","*SURFACE,TYPE=ELEMENT,NAME=DFR_ALL","DF_OUT,","DF_IN,"]
+    w += nset("DJTOP_O", M["o_top"]) + nset("DJBOT_O", M["o_bot"]) + nset("DTIPB", M["t_base"])
+    w+=["*SURFACE,TYPE=NODE,NAME=DJTOP_SL", "DJTOP_O, 1.", "*SURFACE, TYPE=NODE, NAME=DJBOT_SL", "DJBOT_O, 1.", "*SURFACE, TYPE=NODE, NAME=DTIPB_SL", "DTIPB, 1."]
+    ties+= [("DJTOP", "DJTOP_SL", "DIN_ALL", 0.6), ("DJBOT", "DJBOT_SL", "DIN_ALL", 0.6), ("DTIPB", "DTIPB_SL", "DFR_ALL", 0.6)]
+    # skirt (S4R PET) tied to the inner faces of the outer struts
+    Xs, Qs, Xk, Qk = SK["Xs"], SK["Qs"], SK["Xk"], SK["Qk"]; pet = cfg.PET
+    w += ["*NODE, NSET=DSKIRT_N"] + [f"{S + i + 1}, {f(x)}, {f(y)}, {f(z)}" for i, (x, y, z) in enumerate(Wd(Xs))]
+    w += ["*ELEMENT, TYPE=S4R, ELSET=DSKIRT"] + [f"{S + i + 1}, " + ", ".join(str(S + v + 1) for v in q) for i, q in enumerate(Qs)]
+    w+=["*SHELL SECTION,ELSET=DSKIRT,MATERIAL=DPET",f"{pet['t']:g}, 5", "*MATERIAL, NAME=DPET", "*DENSITY", f"{pet['density']:g},", "*ELASTIC", f"{pet['E']:g}, {pet['nu']:g}"]
+    sk=[]
+    for lab, e in fd.faces_in(H[part==0],eid[part==0],M["o_fin"]).items():
+        w+=elset(f"DFIN_{lab}", e); sk.append(f"DFIN_{lab}, {lab}")
+    w+=["*SURFACE,TYPE=ELEMENT,NAME=DOUT_INFACE"]+sk+["*SURFACE,TYPE=ELEMENT,NAME=DSKIRT_SPOS","DSKIRT,SPOS"]
+    ties.append(("DSKIRT", "DSKIRT_SPOS", "DOUT_INFACE", 0.15))
+    for tn, sl, ms, tol in ties:
+        w += [f"*TIE, NAME={tn}, ADJUST=NO, POSITION TOLERANCE={tol:g}", f"{sl}, {ms}"]
+    # ---------------- room skin driven by the untied outer-face strut nodes
+    tied = np.zeros(len(X), bool); tied[np.concatenate([M[k] for k in ("o_seam0", "o_seamL", "o_top", "o_bot", "i_seam0", "i_seamL", "i_top", "i_bot", "t_base")])] = True
+    drv = np.array([v for v in M["o_fout"] if used[v] and not tied[v]])
+    dk, jk = cKDTree(X[drv]).query(Xk, k=4); wk = 1.0 / np.maximum(dk, 1e-3); wk /= wk.sum(1, keepdims=True)
+    w += ["*NODE, NSET=DSKIN_N"] + [f"{K + i + 1}, {f(x)}, {f(y)}, {f(z)}" for i, (x, y, z) in enumerate(Wd(Xk))]
+    w+=["*ELEMENT,TYPE=SFM3D4R,ELSET=DSKIN"] + [f"{K + i + 1}, " + ", ".join(str(K + v + 1) for v in q) for i, q in enumerate(Qk)]
+    w+=["*SURFACE SECTION,ELSET=DSKIN","*EQUATION"]
+    for i in range(len(Xk)):
+        for dof in (1, 2, 3):
+            t_ = [f"{F + drv[jk[i, k]] + 1}, {dof}, {-wk[i, k]:.6f}" for k in range(4)]
+            w += ["5", f"{K + i + 1}, {dof}, 1.0, " + ", ".join(t_[:2]), ", ".join(t_[2:])]
+    w += ["*ELEMENT, TYPE=MASS, ELSET=DSK_MASS"] + [f"{ids['M'] + i + 1}, {K + i + 1}" for i in range(len(Xk))] + ["*MASS, ELSET=DSK_MASS", f"{cfg.SKIN_NODE_MASS:g},"]
+    # ---------------- device self-contact surfaces (zones overlapping by construction at ties excluded)
+    near=np.zeros(len(X),bool); kd=cKDTree(X)
+    near[np.unique(np.concatenate([np.array(g_, int) for g_ in kd.query_ball_point(X[np.flatnonzero(tied)], cfg.SELF_CONTACT_EXCL)]))] = True; excl = near[H].any(1)
+    w += elset("DC_OUT", eid[(part == 0) & ~excl]) + elset("DC_IN", eid[(part == 1) & ~excl])
+    w+=["*SURFACE,TYPE=ELEMENT,NAME=DCOUT_S","DC_OUT,","*SURFACE,TYPE=ELEMENT,NAME=DCIN_S","DC_IN,","*SURFACE,TYPE=ELEMENT,NAME=DTIP_S","DF_TIP,","*SURFACE,TYPE=ELEMENT,NAME=DSK_S","DSKIRT,","*SURFACE,TYPE=ELEMENT,NAME=DOUTALL_S","DF_OUT,","*SURFACE,TYPE=ELEMENT,NAME=DSKIN_S","DSKIN,"]
+    # ---------------- crimp ratio: device-calibrated; start clearance checked if the device's crimped skin is known
+    r0 = float(np.hypot(X[used, 0], X[used, 1]).max()) + cfg.PLATE_GAP; lam = a.lam; clear_min = None
+    ck = dev / f"crimped_skin_lam{lam:.2f}.npz"
+    if ck.exists():
+        mp = np.load(run / "mesh" / f"{a.id}_wall_{a.level}_map.npz"); r_ = vtk.vtkXMLUnstructuredGridReader()
+        r_.SetFileName(str(run / "mesh" / f"{a.id}_wall_{a.level}.vtu")); r_.Update()
+        Wall = vtk_to_numpy(r_.GetOutput().GetPoints().GetData()).astype(float)[mp["coarse_nodes"]]
+        AB = np.load(info["anchors"]); nA = int(AB["n"])
+        pts = np.vstack([np.vstack([0.5 * (AB[f"C{k}"][:-1] + AB[f"C{k}"][1:])[AB["cuff_mask"][k]], AB[f"C{k}"][-1:]]) for k in range(nA)])
+        clear_min = float(np.min(start_clearance(np.load(ck)["Xk"], T, Wall, dict(pts=pts, r=float(AB["ball_r"])))))
+        if clear_min < cfg.CRIMP_CLEAR:
+            raise SystemExit(f"{name}: crimped skin only {clear_min:.2f} mm inside wall/anchors (< {cfg.CRIMP_CLEAR}) -> this heart needs lam < {lam}: FLAG, not written")
+    # ---------------- plates (package frame -> world)
+    zl, zh = X[used, 2].min() - 3.0, X[used, 2].max() + 5.0; n, hp = cfg.PLATES_N, cfg.PLATE_FACET
+    half = r0 * np.tan(np.pi / n) * 1.05; ny = int(np.ceil(2 * half / hp)); nz = int(np.ceil((zh - zl) / hp)); pn, pe, plates = ids["C"], ids["C"], []
+    for k in range(n):
+        th = 2 * np.pi * k / n; er = np.array([np.cos(th), np.sin(th), 0.0]); et = np.array([-np.sin(th), np.cos(th), 0.0]); idx = {}; pts_ = []
+        for j, z in enumerate(np.linspace(zl, zh, nz + 1)):
+            for i, y in enumerate(np.linspace(-half, half, ny + 1)):
+                pn += 1; idx[i, j] = pn; pts_.append((pn, r0 * er + y * et + np.array([0, 0, z])))
+        Pw = Wd(np.array([q for _, q in pts_]))
+        w += [f"*NODE, NSET=DPL{k}_N"] + [f"{q[0]}, {f(x)}, {f(y)}, {f(z)}" for q, (x, y, z) in zip(pts_, Pw)]
+        w += [f"*ELEMENT, TYPE=R3D4, ELSET=DPL{k}"] + [f"{pe + 1 + j * ny + i}, {idx[i, j]}, {idx[i, j + 1]}, {idx[i + 1, j + 1]}, {idx[i + 1, j]}" for j in range(nz) for i in range(ny)]
+        pe += ny * nz; pn += 1; c = Wd((r0 * er)[None])[0]
+        w += ["*NODE, NSET=DPLRP", f"{pn}, {f(c[0])}, {f(c[1])}, {f(c[2])}", f"*RIGID BODY, REF NODE={pn}, ELSET=DPL{k}"]; plates.append((pn, er))
+    w += ["*ELSET, ELSET=DPLATES"] + [", ".join(f"DPL{k}" for k in range(n))] + ["*NSET, NSET=DPLRP"] + [", ".join(str(p) for p, _ in plates)]
+    w += ["*ELEMENT, TYPE=MASS, ELSET=DPLM"] + [f"{ids['M'] + 60_000 + k + 1}, {p}" for k, (p, _) in enumerate(plates)] + ["*MASS, ELSET=DPLM", f"{cfg.PLATE_NODE_MASS:g},"]
+    w += ["*ELEMENT, TYPE=ROTARYI, ELSET=DPLI"] + [f"{ids['M'] + 61_000 + k + 1}, {p}" for k, (p, _) in enumerate(plates)]
+    w += ["*ROTARY INERTIA, ELSET=DPLI", f"{cfg.PLATE_NODE_MASS:g}, {cfg.PLATE_NODE_MASS:g}, {cfg.PLATE_NODE_MASS:g}", "*SURFACE, TYPE=ELEMENT, NAME=DPL_S", "DPLATES,"]
+    # ---------------- delivery surrogate on the paddle ends, V&V part set, temperature
+    rp = ids["RP"]; pc = tv + Rm @ np.array([0.0, 0.0, float(np.mean(X[M["t_end"], 2]))])
+    w += nset("DPADDLES", M["t_end"]) + ["*NODE, NSET=DRP", f"{rp}, {pc[0]:.6f}, {pc[1]:.6f}, {pc[2]:.6f}", "*TRANSFORM, NSET=DRP, TYPE=R",
+          ", ".join(f"{v:.6f}" for v in Rm[:, 0]) + ", " + ", ".join(f"{v:.6f}" for v in Rm[:, 1]),
+          "*SURFACE, TYPE=NODE, NAME=DPAD_S", "DPADDLES, 1.", f"*COUPLING, CONSTRAINT NAME=DELIVERY, REF NODE={rp}, SURFACE=DPAD_S",
+          "*DISTRIBUTING, WEIGHTING METHOD=UNIFORM", "*ELSET, ELSET=VV_PART", "WALL, ANC_B, " + ", ".join(f"SUP{k}" for k in range(8)),
+          "*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"DFRAME_N, {m['T0']:g}"]
+    # ---------------- amplitudes, steps
+    t_cr=a.t_crimp*s;t1=max(t_cr,ramp);t2=t1+ramp; t3=t2+hold; back=(cfg.OPEN_LAMBDA-1.0)/(lam-1.0)
+    pts_ = [(0.0, 0.0), (t_cr, 1.0)] + ([(t1, 1.0)] if t1 > t_cr + 1e-9 else []) + [(t2, back), (t3, back)]; flat = [f"{x:g}, {y:.6f}" for x, y in pts_]
+    w+=["*AMPLITUDE,NAME=CRIMPER,DEFINITION=SMOOTH STEP,TIME=TOTAL TIME"]+ [", ".join(flat[i:i + 4]) for i in range(0, len(flat), 4)]
+    Up = [(p, ((lam - 1.0) * r0 * er) @ Rm.T) for p, er in plates]
+    dev_pairs=["DPL_S, DOUTALL_S","DPL_S, DTIP_S", "DCOUT_S, DCOUT_S", "DCIN_S, DCIN_S", "DCOUT_S, DCIN_S", "DSK_S, DCIN_S", "DSK_S, DSK_S"]
+    pairs1=dev_pairs+["SKIN_SURF,WALL_INNER","BALL_SURF,WALL_INNER"]
+    pairs2=pairs1+["DSKIN_S,WALL_INNER","SKINARM_SURF,DSKIN_S","BALL_SURF,DSKIN_S"]
+    dtf = a.dt_frame * s
+
+    def outs(Ts,k):
+        return ["*OUTPUT,FIELD,NUMBER INTERVAL=10","*NODE OUTPUT","U,UR,RF","*CONTACT OUTPUT,GENERAL CONTACT","CSTRESS,CDISP,CFORCE",
+                f"*OUTPUT,FIELD,NUMBER INTERVAL={cfg.ELEM_OUT_INTERVAL}","*ELEMENT OUTPUT,ELSET=WALL","ESEDEN,EVOL,S,LE,ELASE,EMSF",
+                "*ELEMENT OUTPUT,ELSET=DFRAME","S,LE,ELASE,EMSF","*ELEMENT OUTPUT,ELSET=DSKIRT","S,LE,EMSF","*ELEMENT OUTPUT,ELSET=ANC_B","S,LE,SF",f"*OUTPUT,HISTORY,TIME INTERVAL={Ts/100:g}",
+                "*ENERGY OUTPUT", "ALLKE, ALLIE, ALLAE, ALLVD, ALLWK, ETOTAL","*ENERGY OUTPUT, ELSET=WALL","ALLKE,ALLIE,ALLAE,ALLVD","*ENERGY OUTPUT,ELSET=ANC_B","ALLKE,ALLIE,ALLVD","*ENERGY OUTPUT,ELSET=DFRAME","ALLKE,ALLIE,ALLSE,ALLAE,ALLVD,ALLPD",
+                "*ENERGY OUTPUT,ELSET=DSKIRT","ALLKE,ALLIE,ALLSE,ALLAE","*NODE OUTPUT,NSET=DRP","U1,U2,U3","*NODE OUTPUT, NSET=DPLRP", "U1, U2, U3, RF1, RF2, RF3",
+                "*CONTACT OUTPUT, SURFACE =WALL_INNER","CFN,CAREA"]+(["*CONTACT OUTPUT, SURFACE=DSKIN_S","CFN,CAREA"] if k else []) 
+
+    st=[]
+    for k, (nm,Ts,pairs) in enumerate([("CRIMP_ANCHORS",t1,pairs1),("RELEASE",ramp,pairs2),("HOLD",hold,None)]):
+        st += [f"*STEP, NAME={nm}, NLGEOM=YES", "*DYNAMIC, EXPLICIT", f", {Ts:g}"]
+        if k == 0:
+            st += [f"*FIXED MASS SCALING, ELSET=VV_PART, DT={dt_vv:g}, TYPE=BELOW MIN"]       # the V&V part exactly as 03 (wall, supports, anchors)
+        st += [f"*VARIABLE MASS SCALING, ELSET=DFRAME, DT={dtf:g}, TYPE=BELOW MIN, FREQUENCY={cfg.MS_FREQUENCY}",
+               f"*VARIABLE MASS SCALING, ELSET=DSKIRT, DT={dtf:g}, TYPE=BELOW MIN, FREQUENCY={cfg.MS_FREQUENCY}"]
+        if k == 0:
+            st += ["*BOUNDARY, AMPLITUDE=RAMP"] + anchor_bc + ["*BOUNDARY", "DRP, 3, 6", "DPLRP, 4, 6", "*BOUNDARY, AMPLITUDE=CRIMPER"]
+            st += [f"{p}, {d_ + 1}, {d_ + 1}, {u[d_]:.6f}" for p, u in Up for d_ in range(3)]
+        if pairs:
+            st+=["*CONTACT","*CONTACT INCLUSIONS"]+pairs+["*CONTACT PROPERTY ASSIGNMENT",", , CPROP"]
+        st+=outs(Ts,k)+["*END STEP"]
+    src.write_text("\n".join(model + w + st) + "\n")
+    n_nodes=count_nodes(model+w)
+    info.update(bc="force", time=dict(info["time"], phases=dict(crimp=[0.0, t_cr], anchors=[0.0, ramp], release=[t1, t2], hold=[t2, t3]), total_s=t3),
+                forcebc=dict(device=a.device, mesh=a.mesh, mesh_qc=json.loads((dev / f"{a.mesh}_qc.json").read_text()), lam=lam, start_clearance_min_mm=clear_min, clear_mm=cfg.CRIMP_CLEAR, r0_plates=r0, open_lambda=cfg.OPEN_LAMBDA, plates=n,
+                             t_crimp=t_cr, dt_frame=dtf, dt_vv=dt_vv, alpha_frame=cfg.NITI_ALPHA / s, time_scale=s, ids=ids, niti=cfg.NITI_SE, pet=cfg.PET,
+                             room_mm=cfg.NATIVE_LEAFLET_THICKNESS, n_hex=int(len(H)), n_frame_nodes=int(used.sum()), n_skin_drivers=int(len(drv)),
+                             excluded_from_self_contact=int(excl.sum()), model_nodes_approx=n_nodes, pairs_step1=pairs1, pairs_step2=pairs2,
+                             delivery="DRP: U3, UR1-3 held, U1-U2 free (distributing coupling to the paddle ends)", source_inp=raw.name))
+    (dep / f"{name}_info.json").write_text(json.dumps(info, indent=1))
+    assert n_nodes < cfg.MAX_NODES, f"model has ~{n_nodes} nodes > licence cap {cfg.MAX_NODES}"
+    print(f"{name}: force BC written ({a.device}/{a.mesh}: {len(H)} hex; lam {lam:.2f}, start clearance {'%.2f mm' % clear_min if clear_min is not None else 'not yet known (07f checks)'}; "
+          f"s {s:.2f}: crimp {t_cr:g} s, anchors {ramp:g} s, release {t1:g}-{t2:g} s, hold to {t3:g} s; dt_frame {dtf:g} s, alpha {cfg.NITI_ALPHA / s:g}/s; "
+          f"V&V DT {dt_vv:g} s; ~{n_nodes} nodes)")
+
+if __name__=="__main__":
+    main()
+    
+            
+    
 
 
