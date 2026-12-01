@@ -129,6 +129,7 @@ def main():
         el=np.flatnonzero((part==p_) & np.isin(H,M[f"{pre}_seamL"]).any(1))
         w+=elset(f"DSEAML_{pre}", eid[el]) + [f"*SURFACE, TYPE=ELEMENT,NAME=DSEAML_{pre}_S", f"DSEAML_{pre},"]+ nset(f"DSEAM0_{pre}", M[f"{pre}_seam0"])
         w += [f"*SURFACE, TYPE=NODE, NAME=DSEAM0_{pre}_SL", f"DSEAM0_{pre}, 1."];  ties.append((f"DSEAM_{pre}", f"DSEAM0_{pre}_SL", f"DSEAML_{pre}_S", 0.05))
+    w+=["*SURFACE,TYPE=ELEMENT, NAME=DIN_ALL","DF_IN,","*SURFACE,TYPE=ELEMENT,NAME=DFR_ALL","DF_OUT,","DF_IN,"]
     for e in ends:
         assert used[M[f"o_{e}"]].any(), f"outer '{e}' end has no nodes: check tie_outer_ends in pattern.npz"
         w+=nset(f"DJ{e.upper()}_O", M[f"o_{e}"]) + [f"*SURFACE,TYPE=NODE,NAME=DJ{e.upper()}_SL",f"DJ{e.upper()}_O, 1."]
@@ -239,7 +240,7 @@ def main():
     info.update(bc="force", time=dict(info["time"], phases=dict(crimp=[0.0, t_cr], anchors=[0.0, ramp], release=[t1, t2], hold=[t2, t3]), total_s=t3),
                 forcebc=dict(device=a.device, mesh=a.mesh, mesh_qc=json.loads((dev / f"{a.mesh}_qc.json").read_text()), lam=lam, start_clearance_min_mm=clear_min, clear_mm=cfg.CRIMP_CLEAR, r0_plates=r0, open_lambda=cfg.OPEN_LAMBDA, plates=n,
                              t_crimp=t_cr, dt_frame=dtf, dt_vv=dt_vv, alpha_frame=cfg.NITI_ALPHA / s, time_scale=s, ids=ids, niti=cfg.NITI_SE, pet=cfg.PET,
-                             room_mm=cfg.NATIVE_LEAFLET_THICKNESS, device_full=dfull.name,outer_tied_ends=ends,mu_Wall=a.mu_wall, n_hex=int(len(H)), n_frame_nodes=int(used.sum()), n_skin_drivers=int(len(drv)),
+                             room_mm=cfg.NATIVE_LEAFLET_THICKNESS, device_full=dfull.name,outer_tied_ends=ends,mu_wall=a.mu_wall, n_hex=int(len(H)), n_frame_nodes=int(used.sum()), n_skin_drivers=int(len(drv)),
                              excluded_from_self_contact=int(excl.sum()), model_nodes_approx=n_nodes, pairs_step1=pairs1, pairs_step2=pairs2,
                              delivery="DRP: U3, UR1-3 held, U1-U2 free (distributing coupling to the paddle ends)", source_inp=raw.name))
     (dep / f"{name}_info.json").write_text(json.dumps(info, indent=1))
