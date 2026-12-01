@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import fea_config as cfg
 
-GATE=dict(ke_ie=0.05,ae_wall=0.05,ae_frame=0.10,ae_growth=0.01,etotal=0.01,settle=0.01,penetration=0.3)
+GATE=dict(ke_ie=0.05,ke_end=0.01,ae_wall=0.05,ae_frame=0.10, ae_growth=0.01, etotal=0.01, settle=0.01, settle_mm=0.05,penetration=0.3)
 WINDOW_SETTLE=0.025 #s: settling window at the end of hold phase
 LE_START=350.0/54440.0  # transformation start strain (sL_S / E_A)
 rows=[]
@@ -56,9 +56,12 @@ def energy_checks(Z,W):
             if not m.any():
                 continue
             r = keI[m] / ie[m, 1]
-            gate=(part in ("WALL","DFRAME","DSKIRT") and ph in ("release", "hold", "ramp")) or ph=="hold"
-            why="" if gate else ("crimp: nothing is reported from the crimped state" if ph=="crimp" else "prescribed-motion parts (anchors, driven envelope) carry kinetic energy by construction: reported, gated at hold")
+            gate=(part=="WALL" and ph in ("ramp","release")) or ph=="hold"  # the device is gated only where QoIs are read: the end of the hold
+            why="" if gate else ("crimp: nothing is reported from the crimped state" if ph=="crimp" else "transient by design (crimp 0.1 s + release 0.2 s, mass-scaled frame): device QoIs are read only at the end of the hold, after settling" if part in ("DFRAME","DSKIRT") else 
+                                 "prescribed-motion parts (anchors, driven envelope) carry kinetic energy by construction: reported, gated at hold")
             add("quasi-static",f"KE/IE {part} {ph} (max)",100 * r.max(),"%","< 5 %" if gate else "reported",ok(r.max() < GATE["ke_ie"]) if gate else "INFO", why)
+            if ph=="hold" and part in ("WALL","DFRAME"):
+                add("quasi-static", f"KE/IE {part} at the end of the hold", 100 * r[-1], "%", f"< {100 * GATE['ke_end']:g} %", ok(r[-1] < GATE["ke_end"]), "the state the QoIs are read from is at rest")
         if ae is not None:
             for ph, (a,b) in W.items():
                 iE=at(ie,b);aE=at(ae,b)
@@ -133,6 +136,11 @@ def device_checks(Z,info,o,ez):
     rn, re_ = r0[bins == best].mean(), r1[bins == best].mean()
     add("QoI", "frame equatorial radius, nominal -> end of hold", f"{rn:.2f} -> {re_:.2f}", "mm", "", "INFO", "mean radius of the widest 1-mm band")
     add("QoI", "under-expansion of the frame (1 - r_end / r_nominal)", 100 * (1 - re_ / rn), "%", "", "INFO", "0 = full self-expansion; > 0 = the wall holds the frame back")
+    t=Z["times"];ks=np.flatnonzero(t>=t[-1] - WINDOW_SETTLE - 1e-12);band = bins == best
+    if len(ks) >= 2:                                                                                       # geometric settling of the frame
+        rk = [rad(x0 + Z["U"][k][row])[0][band].mean() for k in ks]
+        add("quasi-static", "settling: frame radius change over the last 0.025 s", max(rk) - min(rk), "mm", f"< {GATE['settle_mm']:g} mm",
+            ok(max(rk) - min(rk) < GATE["settle_mm"]), "the frame must be at rest where the QoIs are read (damping + inertia forces vanish only at rest)")
     if "drp" in Z.files and len(Z["drp"]):
         n = int(Z["drp"][0]); u1, u2 = hist(Z, f"hist_n{n}_U1"), hist(Z, f"hist_n{n}_U2")
         if u1 is not None and u2 is not None:
@@ -146,7 +154,10 @@ def device_checks(Z,info,o,ez):
         kc,kh=int(np.argmin(np.abs(dt_-t1))),int(np.argmin(np.abs(dt_-t3)))
         a=LE[kc]; add("superelastic","frame LE max principal at crimp end p50/p99/max",f"{100 * np.median(a):.2f} / {100 * np.percentile(a, 99):.2f} / {100 * a.max():.2f}", "%", "p99 < 8 %", ok(np.percentile(a, 99) < 0.08), "recoverable nitinol range ~6-8 % (no plasticity in the model)")
         add("superelastic","frame share transformed / > 6% / > 8% at crimp end",f"{100 * (a > LE_START).mean():.1f} / {100 * (a > 0.06).mean():.1f} / {100 * (a > 0.08).mean():.1f}", "% of elements", "", "INFO", "transformed = LE > sL_S / E_A (0.64 %)")
-        b = LE[kh]; add("superelastic", "frame LE after release + hold p99 / max / elements > 1 %", f"{100 * np.percentile(b, 99):.2f} / {100 * b.max():.2f} / {int((b > 0.01).sum())}", "% | % | n", "p99 < 1 %", ok(np.percentile(b, 99) < 0.01), "recovery: a free frame returns to ~0; residual = locked contact or constraint")
+        b = LE[kh]; air = len(Z["wall_nodes"]) == 0                       # recovery is a gate only for a FREE frame (air); in the heart the wall holds it
+        add("superelastic","frame LE after release + hold p99 / max / elements > 1 %", f"{100 * np.percentile(b, 99):.2f} / {100 * b.max():.2f} / {int((b > 0.01).sum())}", "% | % | n",
+            "p99 < 1 %" if air else "reported", ok(np.percentile(b, 99) < 0.01) if air else "INFO",
+            "recovery: a free frame returns to ~0; residual = locked contact or constraint" if air else "in the heart the frame stays loaded by the wall: strain of the deployed (under-expanded) state")
         tr=b>LE_START
         if tr.any():
             add("superelastic", "frame Mises at end of hold, transformed elements p50 / p99", f"{np.median(Sm[kh][tr]):.0f} / {np.percentile(Sm[kh][tr], 99):.0f}", "MPa", "", "INFO", "compare with the unloading plateau sU 120-152 MPa")
