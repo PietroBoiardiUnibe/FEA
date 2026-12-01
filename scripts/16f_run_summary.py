@@ -72,7 +72,8 @@ def main():
     flags = [r["check"] for r in rows if r["verdict"] == "FLAG"]
     verdict = "ALL GATES PASS" if not flags else f"{len(flags)} FLAG(S): " + "; ".join(flags)
 
-    nq = len([r for r in rows if r["group"] in ("quasi-static", "mesh")])
+    qs=[r for r in rows if r["group"] in ("quasi-static","mesh") and r["verdict"]!="INFO"]
+    nq=len(qs)
     hh = [1.8, 0.27 * nq + 0.8, 4.4]; fig = plt.figure(figsize=(19, sum(hh)), facecolor="white")
     g = fig.add_gridspec(3, 1, height_ratios=hh, hspace=0.08)
     gt = g[1].subgridspec(1, 2, width_ratios=[1.15, 1.0], wspace=0.06); gp = g[2].subgridspec(1, 3, wspace=0.22)
@@ -81,7 +82,6 @@ def main():
     ax.text(0, 0.80, ident, fontsize=9, va="top", color=INK, linespacing=1.5)
     ax.text(0, -0.02, ("PASS  " if not flags else "! ") + "\n".join(textwrap.wrap(verdict, 210)), fontsize=9.5, va="bottom", ha="left", color=INK,
             bbox=dict(boxstyle="round,pad=0.4", fc="#e3f1e3" if not flags else "#fde9d9", ec=GRID))
-    qs = [r for r in rows if r["group"] in ("quasi-static", "mesh")]
     qoi = [r for r in rows if r["group"] == "QoI"] + [r for r in rows if r["group"] == "superelastic"]
     table(fig.add_subplot(gt[0]), qs, "credibility checks (quasi-static explicit, energy, penetration, settling, mesh)")
     table(fig.add_subplot(gt[1]), qoi, "QoIs at the end of the hold + superelastic sanity", width=56, cw=(0.47, 0.23, 0.10, 0.10, 0.10))
