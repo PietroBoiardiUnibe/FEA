@@ -86,7 +86,8 @@ def main():
     T.auto_set_font_size(False); T.set_fontsize(8); T.scale(1, 1.35)
     ax2.set_title(f"verdict (decision QoIs: crimp plateau force, release-window force, lift-off diameter, LE p99, transformed share): {verdict}", fontsize=9, loc="left", wrap=True)
     fig.suptitle(f"{a.device}: device-mesh study in air (frame only, lam {cfg.CRIMP_LAMBDA_MAX}, crimp {cfg.T_CRIMP} s, release {cfg.T_RAMP} s)", fontsize=12, x=0.02, ha="left")
-    out = cfg.RUNS / "_device" / a.device; stem = f"air_mesh_study_{a.meshes[0]}_vs_{a.meshes[1]}"; fig.savefig(out / f"{stem}.png", dpi=150, bbox_inches="tight"); plt.close(fig)
+    out = cfg.RUNS / "_device" / a.device / "mesh_study"; out.mkdir(exist_ok=True)
+    stem = f"air_mesh_study_{a.meshes[0]}_vs_{a.meshes[1]}"; fig.savefig(out / f"{stem}.png", dpi=150, bbox_inches="tight"); plt.close(fig)
     (out / f"{stem}.json").write_text(json.dumps(dict(device=a.device, meshes=a.meshes, tolerance=TOL, worst_decision_diff=worst, verdict=verdict, table=tab), indent=1))
     for r in tab:
         print(f"{r['qoi']:<45} {r['unit']:<3} {r['in_heart_mesh']:>10.2f} {r['fine_mesh']:>10.2f} {100 * r['rel_diff']:+7.1f} %")
