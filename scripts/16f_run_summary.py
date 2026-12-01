@@ -20,8 +20,7 @@ import textwrap
 import numpy as np
 import fea_config as cfg
 
-spec = importlib.util.spec_from_file_location("chk", Path(__file__).with_name("07f_che" \
-"cks_fbc.py")); chk = importlib.util.module_from_spec(spec); spec.loader.exec_module(chk)
+spec = importlib.util.spec_from_file_location("chk", Path(__file__).with_name("07f_checks_fbc.py")); chk = importlib.util.module_from_spec(spec); spec.loader.exec_module(chk)
 
 INK, MUTED, GRID = "#0b0b0b", "#898781", "#e1e0d9"
 PART_COL = dict(WALL="#2a78d6", DFRAME="#eb6834", ANC_B="#1baf7a", ASM="#898781")             # fixed colour per part (categorical slots 1-3 + neutral)
@@ -41,7 +40,7 @@ def table(ax,rows,title,width=64,cw=(0.53, 0.17, 0.10, 0.10, 0.10)):
     if not rows:
         return
     cells=[[textwrap.shorten(r["check"], width), fmt(r["value"]), r["unit"], r["gate"], VERDICT[r["verdict"]][0]] for r in rows]
-    T=ax.table(cellTExt=cells,colLabels=["check / quantity", "value", "unit", "gate", "verdict"], loc="upper left", cellLoc="left", colLoc="left",
+    T=ax.table(cellText=cells,colLabels=["check / quantity", "value", "unit", "gate", "verdict"], loc="upper left", cellLoc="left", colLoc="left",
                  colWidths=list(cw))
     T.auto_set_font_size(False); T.set_fontsize(7.6);T.scale(1,1.12)
     for (i, j), c in T.get_celld().items():
@@ -74,7 +73,7 @@ def main():
     verdict = "ALL GATES PASS" if not flags else f"{len(flags)} FLAG(S): " + "; ".join(flags)
 
     nq = len([r for r in rows if r["group"] in ("quasi-static", "mesh")])
-    hh = [1.5, 0.27 * nq + 0.8, 4.4]; fig = plt.figure(figsize=(19, sum(hh)), facecolor="white")
+    hh = [1.8, 0.27 * nq + 0.8, 4.4]; fig = plt.figure(figsize=(19, sum(hh)), facecolor="white")
     g = fig.add_gridspec(3, 1, height_ratios=hh, hspace=0.08)
     gt = g[1].subgridspec(1, 2, width_ratios=[1.15, 1.0], wspace=0.06); gp = g[2].subgridspec(1, 3, wspace=0.22)
     ax = fig.add_subplot(g[0]); ax.axis("off")

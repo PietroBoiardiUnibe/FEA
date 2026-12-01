@@ -1,0 +1,103 @@
+"""
+ParaView time series animations of ONE run (stage o or force BC): every part, every output frame on the deformed geometry
+
+Usage: python 13f_series.py --id SYN_0001 --level L3 --tag cen_hard_ramp0.2_fbc_ct [--npz path]
+Reads : deploy_<level>_<tag>/<name>.inp (exact wall C3D10M mesh), <name>_results.npz (05f), <name>_info.json
+Writes: deploy_<level>_<tag>/post/paraview/  wall.pvd, frame.pvd, skin.pvd (+ skirt.pvd), anchors.pvd  (+ the per-frame .vtu/.vtp files)
+        Open all .pvd files in ParaView together: one time slider plays the whole deployment.
+
+Wall   point data: U (mm, vector), U_mag_mm, CPRESS_kPa (contact pressure) | cell data (last element-output frame <= t): LE_maxP_pct, VM_kPa, SED_kPa, J
+Frame  point data: U, U_mag_mm | cell data: LE_maxP_pct (max principal log strain), Mises_MPa, transformed (1 if LE > sL_S / E_A)
+Skin / skirt point data: U, U_mag_mm.  Anchors: tubes (arm radius) + balls along the deformed beam centre lines (as 15).
+Stage-0 runs (no frame): envelope.pvd = the driven device envelope (03 cuff.vtp, node labels 2,000,001 ...), so both BCs show their device side.
+"""
+import argparse
+import importlib.util
+import json
+import numpy as np
+from pathlib import Path
+import vtk
+import pyvista as pv
+from vtkmodules.util.numpy_support import numpy_to_vtk
+import fea_config as cfg
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py")); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+
+m13, m15 = load("13_fields"), load("15_anchor_series")
+LE_START = 350.0 / 54440.0
+
+def ugrid(P,conn,vtype,cell,point):
+    g=vtk.vtkUnstructuredGrid(); pts=vtk.vtkPoints(); pts.SetData(numpy_to_vtk(np.ascontiguousarray(P),deep=True)); g.SetPoints(pts)
+    ca=vtk.vtkCellArray()
+    for c in conn:
+        ca.InsertNextCell(len(c),[int(i) for i in c])
+    g.SetCells(vtype,ca)
+    for data,arrs in ((g.GetCellData(), cell), (g.GetPointData(), point)):
+        for nm,a in arrs.items():
+            v=numpy_to_vtk(np.ascontiguousarray(a,dtype=np.float32),deep=True); v.SetName(nm); data.AddArray(v)
+    return g
+
+def write(obj,path):
+    w=vtk.vtkXMLUnstructuredGridWriter() if isinstance(obj,vtk.vtkUnstructuredGrid) else vtk.vtkXMLPolyDataWriter()
+    w.SetFileName(str(path)); w.SetInputData(obj); w.SetDataModeToBinary(); w.Write()
+
+def pvd(path, items):
+    path.write_text('<?xml version="1.0"?>\n<VTKFile type="Collection" version="0.1">\n<Collection>\n'
+                    + "\n".join(f'<DataSet timestep="{t:.6g}" file="{f}"/>' for t, f in items) + "\n</Collection>\n</VTKFile>\n")
+
+def part_rows(lab,conn):
+    """element connectivity in node LABELS-> local point ids + the result rows of those points"""
+    u = np.unique(conn); rows = np.searchsorted(lab, u); return rows, np.searchsorted(u, conn)
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--id",default="SYN_0001");ap.add_argument("--level",default="L3"); ap.add_argument("--tag",required=True);ap.add_argument("--npz",default="")
+    a=ap.parse_args(); run=cfg.RUNS/a.id;  name = f"{a.id}_{a.level}_{a.tag}"; dep = run / f"deploy_{a.level}_{a.tag}"
+    Z = np.load(a.npz or dep / f"{name}_results.npz"); info = json.loads((dep / f"{name}_info.json").read_text()); lab = Z["labels"]; t = Z["times"]
+    out = dep / "post" / "paraview"; out.mkdir(parents=True, exist_ok=True)
+    # wall (exact C3D10M mesh of the input; wall node labels 1..N)
+    Pw, T10 = m13.read_wall(dep / f"{name}.inp"); wrows = np.searchsorted(lab, np.arange(1, len(Pw) + 1))
+    cp_lab = Z["cpress_labels"] if "cpress" in Z.files else None
+    et = Z["elem_times"] if "elem_times" in Z.files else np.zeros(0)
+    erow = np.searchsorted(Z["elem_labels"], np.arange(1, len(T10) + 1)) if len(et) else None
+    parts = {}
+    for nm, key in (("frame", "frame"), ("skin", "skin"), ("skirt", "skirt")):
+        if f"{key}_conn" in Z.files:
+            parts[nm] = part_rows(lab, Z[f"{key}_conn"])
+    if "frame" not in parts and info.get("expander_node0") and Path(info.get("device", "")).exists():       # stage 0: the driven envelope
+        env = pv.read(info["device"]); parts["envelope"] = (np.searchsorted(lab, info["expander_node0"] + 1 + np.arange(env.n_points)), env.faces.reshape(-1, 5)[:, 1:])
+    if "frame" in parts and "dev_times" in Z.files:
+        srt = np.argsort(Z["frame_field_el"]); fmap = srt[np.searchsorted(Z["frame_field_el"][srt], Z["frame_el"])]   # frame_el order -> field rows
+    anc = None
+    if info.get("anchors") and Path(info["anchors"]).exists() and len(Z["anc_nodes"]):
+        AB = np.load(info["anchors"]); nA, sh, nid, anc = int(AB["n"]), float(AB["shift"]), m15.ANC_N0, []
+        for k in range(nA):
+            C0 = AB[f"C{k}"] - sh * AB[f"er{k}"]; anc.append((C0, np.searchsorted(lab, np.arange(nid + 1, nid + 1 + len(C0))))); nid += len(C0)
+    col = {k: [] for k in ["wall"] + list(parts) + (["anchors"] if anc else [])}
+    for f, tf in enumerate(t):
+        U = Z["U"][f].astype(float)
+        Uw = U[wrows]; point = dict(U=Uw, U_mag_mm=np.linalg.norm(Uw, axis=1))
+        if cp_lab is not None:
+            cp = np.zeros(len(Pw)); m = cp_lab <= len(Pw); cp[cp_lab[m] - 1] = 1e3 * Z["cpress"][f][m]; point["CPRESS_kPa"] = cp
+        cell = {}
+        if len(et) and (et <= tf + 1e-9).any():
+            ke = int(np.flatnonzero(et <= tf + 1e-9)[-1]); F = m13.fields(Z, ke)
+            cell = {k: F[k][erow] for k in ("LE_maxP_pct", "VM_kPa", "SED_kPa", "J")}
+        write(ugrid(Pw + Uw, T10, vtk.VTK_QUADRATIC_TETRA, cell, point), out / f"wall_{f:04d}.vtu"); col["wall"].append((tf, f"wall_{f:04d}.vtu"))
+        for nm, (rows, loc) in parts.items():
+            P0 = Z["X0"][rows]; Up = U[rows]; cell = {}
+            vt = vtk.VTK_HEXAHEDRON if loc.shape[1] == 8 else vtk.VTK_QUAD
+            if nm == "frame" and "dev_times" in Z.files:
+                kd = int(np.argmin(np.abs(Z["dev_times"] - tf))); le = Z["frame_LEmax"][kd][fmap]
+                cell = dict(LE_maxP_pct=100 * le, Mises_MPa=Z["frame_Smises"][kd][fmap], transformed=(le > LE_START).astype(float))
+            write(ugrid(P0 + Up, loc, vt, cell, dict(U=Up, U_mag_mm=np.linalg.norm(Up, axis=1))), out / f"{nm}_{f:04d}.vtu"); col[nm].append((tf, f"{nm}_{f:04d}.vtu"))
+        if anc:
+            write(m15.frame_polydata([C0 + U[i] for C0, i in anc], float(AB["arm_r"]), float(AB["ball_r"])), out / f"anchors_{f:04d}.vtp"); col["anchors"].append((tf, f"anchors_{f:04d}.vtp"))
+    for k, items in col.items():
+        pvd(out / f"{k}.pvd", items)
+    print(f"{name}: {len(t)} frames -> {out} ({', '.join(f'{k}.pvd' for k in col)})")
+
+if __name__ == "__main__":
+    main()
+    
