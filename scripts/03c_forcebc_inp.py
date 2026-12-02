@@ -95,7 +95,8 @@ def main():
     ap.add_argument("--lam", type=float, default=cfg.CRIMP_LAMBDA_MAX, help="crimp ratio (device-calibrated; lower it only for a heart flagged by the clearance check)")
     ap.add_argument("--t_crimp",type=float,default=cfg.T_CRIMP);ap.add_argument("--dt_frame",type=float,default=cfg.DT_FRAME)
     ap.add_argument("--mu_wall",type=float,default=0.0, help="friction coefficient on the frame-wall pair only (DSKIN_S-WALL_INNER); 0 = frozen frictionless")
-    ap.add_argument("--skirt",action="store_true",help="include the PET skirt shell (S4R); default OFF (frozen 2026-12-01): sealing only, no hoop load on an under-expanded frame, abort cause of early trial runs")
+    ap.add_argument("--skirt",action="store_true",help="include the PET skirt shell (S4R); default OFF : sealing only, no hoop load on an under-expanded frame, abort cause of early trial runs")
+    ap.add_argument("--hold", type=float, default=0.2, help="hold duration (s, before time scaling) so the frame settles before the QoIs are read")
     a=ap.parse_args()
     skirt_on=a.skirt
     run=cfg.RUNS/a.id; name = f"{a.id}_{a.level}_{a.tag}"; dep = run / f"deploy_{a.level}_{a.tag}"; dev = cfg.DEVICES / a.device
@@ -106,7 +107,8 @@ def main():
     assert info.get("anchors"), "03c needs the FULL-device input (03 --full)"
     dfull=run/(f"device_full_{a.device}" if (run / f"device_full_{a.device}").exists() else "device_full")  # 02b --device folder, else the frozen one
     T=np.array(json.loads((dfull/"device_full.json").read_text())["device_to_world"]); Rm,tv=T[:3, :3], T[:3, 3]; Wd = lambda P: world(T, P)
-    s = float(info["time"].get("time_scale", 1.0)); ramp, hold = float(info["time"]["ramp_s"]), float(info["time"]["hold_s"])
+    s = float(info["time"].get("time_scale", 1.0)); ramp, hold = float(info["time"]["ramp_s"]), a.hold*s # 03 ramp (frozen V&V, 0.2 s after 0.1 s crimp procedure); force-BC hold set here
+    
     model,anchor_bc,dt_vv=frozen_vv(L,info)
     model[1]=f"{name}: force controlled deployment (plate crimp + superelastic self-expansion of nitinol like struts of stents, meshed as solid {a.device}, anchors first as in clinical practice). mm t s MPa"
     M = np.load(dev / f"{a.mesh}.npz"); SK = np.load(dev / "skirt.npz"); X, H, part = M["X"], M["H"], M["part"]
@@ -213,11 +215,11 @@ def main():
     Up = [(p, ((lam - 1.0) * r0 * er) @ Rm.T) for p, er in plates]
     dev_pairs=["DPL_S, DOUTALL_S","DPL_S, DTIP_S", "DCOUT_S, DCOUT_S", "DCIN_S, DCIN_S", "DCOUT_S, DCIN_S"] + (["DSK_S, DCIN_S", "DSK_S, DSK_S"] if skirt_on else [])
     pairs1=dev_pairs+["SKIN_SURF,WALL_INNER","BALL_SURF,WALL_INNER"]
-    pairs2=pairs1+["DSKIN_S,WALL_INNER","SKINARM_SURF,DSKIN_S","BALL_SURF,DSKIN_S"]
+    pairs2=pairs1+["DSKIN_S,WALL_INNER"]+(["SKINARM_SURF,DSKIN_S"] if any("NAME=SKINARM_SURF" in l for l in L) else [])+["BALL_SURF,DSKIN_S"] # arm skin only if 03 wrote one
     dtf = a.dt_frame * s
 
     def outs(Ts,k):
-        o=["*OUTPUT,FIELD,NUMBER INTERVAL=10","*NODE OUTPUT","U,UR,RF","*CONTACT OUTPUT,GENERAL CONTACT","CSTRESS,CDISP,CFORCE",
+        o=[f"*OUTPUT,FIELD,NUMBER INTERVAL={20 if k==2 else 10}","*NODE OUTPUT","U,UR,RF","*CONTACT OUTPUT,GENERAL CONTACT","CSTRESS,CDISP,CFORCE",
                 f"*OUTPUT,FIELD,NUMBER INTERVAL={cfg.ELEM_OUT_INTERVAL}","*ELEMENT OUTPUT,ELSET=WALL","ESEDEN,EVOL,S,LE,ELASE,EMSF",
                 "*ELEMENT OUTPUT,ELSET=DFRAME","S,LE,ELASE,EMSF","*ELEMENT OUTPUT,ELSET=DSKIRT","S,LE,EMSF","*ELEMENT OUTPUT,ELSET=ANC_B","S,LE,SF",f"*OUTPUT,HISTORY,TIME INTERVAL={Ts/100:g}",
                 "*ENERGY OUTPUT", "ALLKE, ALLIE, ALLAE, ALLVD, ALLWK, ETOTAL","*ENERGY OUTPUT, ELSET=WALL","ALLKE,ALLIE,ALLAE,ALLVD","*ENERGY OUTPUT,ELSET=ANC_B","ALLKE,ALLIE,ALLVD","*ENERGY OUTPUT,ELSET=DFRAME","ALLKE,ALLIE,ALLSE,ALLAE,ALLVD,ALLPD",

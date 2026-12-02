@@ -201,13 +201,12 @@ def anchor_blocks(AB):
                 w+=["*ELEMENT, TYPE=SFM3D4R, ELSET=SKIN_E","\n".join(f"{e}, {a_}, {b_}, {c_}, {d_}" for e,(a_,b_,c_,d_) in zip(ids_q,q))]
                 if AB["cuff_mask"][k][j]: skin_arm+=list(ids_q)
 
-    w+=["*SURFACE SECTION, ELSET=SKIN_E","*ELSET, ELSET=SKIN_ARM",lines(skin_arm)]
+    w+=["*SURFACE SECTION, ELSET=SKIN_E"]+(["*ELSET, ELSET=SKIN_ARM",lines(skin_arm)] if skin_arm else[]) # arm-envelope skin only where an arm runs OUTSIDE the ball alongside the envelope
     w+=["*NSET, NSET=SKIN_N, GENERATE",f"{SKIN_N0+1}, {snid}, 1","*ELEMENT, TYPE=MASS, ELSET=SKIN_MASS"]
     w+=["\n".join(f"{SKIN_M0+i}, {SKIN_N0+i}" for i in range(1,snid-SKIN_N0+1)),"*MASS, ELSET=SKIN_MASS",f"{SKIN_NODE_MASS:g},"]  # penalty contact needs nodal mass
     w+=["*ELSET, ELSET=ANC_B"]+[", ".join(f"ANC{k}_B" for k in range(nA))]
     w+=["*ELSET, ELSET=BALL_E"]+[", ".join(f"BALL{k}_E" for k in range(nA))]
-    w+=["*SURFACE, TYPE=ELEMENT, NAME=SKIN_SURF","SKIN_E, SPOS","*SURFACE, TYPE=ELEMENT, NAME=SKINARM_SURF","SKIN_ARM, SPOS",
-        "*SURFACE, TYPE=ELEMENT, NAME=BALL_SURF","BALL_E, SPOS"]
+    w+=["*SURFACE,TYPE=ELEMENT, NAME=SKIN_SURF","SKIN_E, SPOS"]+(["*SURFACE, TYPE=ELEMENT, NAME=SKINARM_SURF","SKIN_ARM, SPOS"] if skin_arm else []) + ["*SURFACE,TYPE=ELEMENT, NAME=BALL_SURF","BALL_E, SPOS"]
     w+=["*MATERIAL, NAME=NITI_EQ","*DENSITY",f"{cfg.NITI_DENSITY:g},","*ELASTIC",f"{cfg.ANCHOR_E_EFF:g}, {cfg.ANCHOR_NU:g}",f"*DAMPING, ALPHA={cfg.ANCHOR_ALPHA:g}"]
     return w,bc,(nid-ANC_N0)+(bnid-BALL_N0)+ (snid-SKIN_N0)
 
@@ -369,7 +368,7 @@ def main():
     if root_bc: #anchor roots : radial translation back to the deployed position (same ramp), rotations held at 0
         w+=["\n".join(f"{nr}, {d+1}, {d+1}, {u[d]:.6f}" for nr,u in root_bc for d in range(3))]
         w+=["\n".join(f"{nr}, {d}, {d}, 0." for nr,_ in root_bc for d in (4,5,6))]
-    pairs=["EXP_SURF, WALL_INNER"]+(["SKIN_SURF, WALL_INNER","BALL_SURF, WALL_INNER","SKINARM_SURF, EXP_SURF","BALL_SURF, EXP_SURF"] if root_bc else [])
+    pairs=["EXP_SURF, WALL_INNER"]+(["SKIN_SURF, WALL_INNER","BALL_SURF, WALL_INNER"]+(["SKINARM_SURF, EXP_SURF"] if any("NAME=SKINARM_SURF" in l for l in blocks) else [])+["BALL_SURF, EXP_SURF"] if root_bc else [])
     w+=["*CONTACT","*CONTACT INCLUSIONS"]+pairs+["*CONTACT PROPERTY ASSIGNMENT", ", , CPROP"]+(["EXP_SURF, WALL_INNER, CPROP_BOND"] if a.contact=="bonded" else [])
     if a.penalty!=1.0: # penalty stiffness of every contact pair scaled (abaqus defaults to 1, chosen from the underlying element stiffness)
         w+=["*CONTACT CONTROLS ASSIGNMENT, TYPE= SCALE PENALTY", f", , {a.penalty:g}"]

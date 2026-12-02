@@ -45,9 +45,16 @@ def load_module(name):
     return mod
 
 # anchor geometry
-def anchor_path(theta_deg):
+def anchor_path(theta_deg,dev=None):
     """J-arm centre line (root on the ventricular cap-> out under the cuff-> back toward the atrium) + ball centre 2 mm beyond the arm end.
-     The measured control polyline is smoothed and resampled at equal arc length"""
+     The measured control polyline is smoothed and resampled at equal arc length.
+     dev = anchors.npz of a device package (02e microCT): its measured centre line + ball centre (package frame), rotated to theta_deg."""
+    if dev is not None:
+        a= np.radians(theta_deg - float(dev["angle0_deg"]));R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1.0]])
+        P,bc=np.asarray(dev["path"],float), np.asarray(dev["ball_c"],float)
+        inside=np.linalg.norm(P-bc,axis=1)<float(dev["ball_r"]) # scanned arm points inside the (rigid, artificial) ball
+        i_in=int(np.argmax(inside)) if inside.any() else len(P) # the arm ENDS where it enters the ball
+        return np.vstack([P[:i_in], bc[None]]) @ R.T                               # ... then straight to the ball centre (no fold-back past the tip)
     P = np.array([(r, Z_NAT_TO_PKG - z) for r, z in ANCHOR_PATH_NAT], float)
     Q = np.vstack([2 * P[0] - P[1], P, 2 * P[-1] - P[-2]]); sm = []
     for i in range(1, len(Q) - 2):
@@ -85,15 +92,15 @@ def to_trimesh(ms):
     cm=ms.current_mesh(); M=trimesh.Trimesh(cm.vertex_matrix(), cm.face_matrix(), process=True); trimesh.repair.fix_normals(M)
     return M
 
-def anchor_surface(theta_deg,s):
+def anchor_surface(theta_deg,s,dev=None):
     """closed anchor body as arm tube U ball at angle theta, scaled by s, re-meshed isotropically to  ~cfg.ANCHOR_ELEM*s.
     Built at ANCHOR_DEG0 and rotated into place.Used for the LANDING (every surface vertex counts) and the start-position checks; the FEA itself uses the beam centre lines.
     """
-    path=anchor_path(ANCHOR_DEG0)
-    ball=trimesh.creation.icosphere(subdivisions=3, radius=BALL_D/2); ball.apply_translation(path[-1])
+    path=anchor_path(ANCHOR_DEG0,dev); arm_rad, ball_rad = (float(dev["arm_r"]), float(dev["ball_r"])) if dev is not None else (ARM_D/2, BALL_D/2)
+    ball=trimesh.creation.icosphere(subdivisions=3,radius=ball_rad); ball.apply_translation(path[-1])
     ms=pymeshlab.MeshSet()
 
-    for m in (tube(path, ARM_D/2),ball):
+    for m in (tube(path[:-1] if dev is not None else path,arm_rad),ball):
         ms.add_mesh(pymeshlab.Mesh(np.asarray(m.vertices,float),np.asarray(m.faces,np.int32)))
     ms.generate_boolean_union(first_mesh=0, second_mesh=1)
     A=to_trimesh(ms)
@@ -106,15 +113,27 @@ def anchor_surface(theta_deg,s):
     assert A.is_watertight, f"anchor at {theta_deg} deg not watertight after remeshing"
     return A
 
+def skin_profile(dev_dir,s):
+    """Device package (02e): room-skin (r, z) profile from skirt.npz Xk (structured rows, axisymmetric), atrial -> ventricular, x s,
+    resampled every 1 mm like the replica expander; widest-band middle (r >= max - 0.1) = the landing reference."""
+    X=np.load(dev_dir/"skirt.npz")["Xk"]; nt=int(np.sum(np.isclose(X[:, 2], X[0, 2], atol=1e-6)))
+    P = np.c_[np.hypot(X[::nt, 0], X[::nt, 1]), X[::nt, 2]] * s; P = P[np.argsort(P[:, 1])]
+    arc = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(P, axis=0).T))]); ss = np.linspace(0, arc[-1], max(int(round(arc[-1])), 2) + 1)
+    prof = np.stack([np.interp(ss, arc, P[:, 0]), np.interp(ss, arc, P[:, 1])], 1); band = prof[prof[:, 0] >= prof[:, 0].max() - 0.1, 1]
+    return prof, 0.5*(band.min() + band.max())
+
+
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id",default="SYN_0001")
     ap.add_argument("--clearance", type=float,default=cfg.LANDING_CLEARANCE,help="c (mm): worst anchor vertex below the local planned annulus")
     ap.add_argument("--axis", default=cfg.AXIS_RULE, choices=("centroid","perimeter","mec"), help="cuff axis rule (default: clinical CT convention)")
+    ap.add_argument("--device",default="",help="device package with anchors.npz + skirt.npz (02e, e.g. evoque_44_ct); empty = replica STL (frozen stage 0)")
     a=ap.parse_args()
     d02=load_module("02_device")
-    out=cfg.RUNS/a.id/"device_full"; out.mkdir(parents=True, exist_ok=True)
+    dev=dict(np.load(cfg.DEVICES/a.device/"anchors.npz")) if a.device else None # device package anchors (02e) or the replica path
+    out=cfg.RUNS/a.id/(f"device_full_{a.device}" if a.device else "device_full"); out.mkdir(parents=True, exist_ok=True)  
     plan=json.loads((cfg.PLANS/ f"{a.id}_plan.json").read_text())
     off=contour_centre(plan,a.axis); plan=axis_plan(plan,off); fr=plan["frame"] # the CUFF axis: placement, anchors, crimp about it
     print(f"cuff axis rule '{a.axis}': {np.linalg.norm(off):.2f} mm from the 07b centre at {np.degrees(np.arctan2(off[1], off[0])) % 360:.0f} deg")
@@ -122,20 +141,20 @@ def main():
     assert np.dot(np.cross(e1, e2), n) > 0, "annulus frame must be right-handed"
 
     #sizing from device real IFU and the skirt contact surface in DEVICE coordinates
-    m=d02.measure(cfg.EVOQUE)
+    m=None if a.device else d02.measure(cfg.EVOQUE)
     size,note=d02.choose_size(plan["d_perim_mm"], plan["d_max_mm"], cfg.SIZING_PHASE)
     print(f"{a.id}: d_perim {plan['d_perim_mm']:.1f} mm, d_max {plan['d_max_mm']:.1f} mm ({cfg.SIZING_PHASE}) -> EVOQUE {size} mm: {note}")
     if size is None:
         raise SystemExit(f"FLAG {a.id}: no IFU size ({note}) -> not deployed")
     s=size/44.0
-    prof,z_mid,_=d02.expander_profile(m,size,cfg.NATIVE_LEAFLET_THICKNESS)
+    prof,z_mid=skin_profile(cfg.DEVICES/a.device,s) if a.device else d02.expander_profile(m,size,cfg.NATIVE_LEAFLET_THICKNESS)[:2]
     th=np.linspace(0,2*np.pi, NTHETA, endpoint=False); npf=len(prof)
     cuff = np.stack([prof[:, 0][None, :] * np.cos(th)[:, None], prof[:, 0][None, :] * np.sin(th)[:, None],
                      np.broadcast_to(prof[:, 1], (NTHETA, npf))], -1).reshape(-1, 3)
     quads = np.array([[j * npf + i, ((j + 1) % NTHETA) * npf + i, ((j + 1) % NTHETA) * npf + i + 1, j * npf + i + 1]
                       for j in range(NTHETA) for i in range(npf - 1)])
     angles=[ANCHOR_DEG0+ANCHOR_STEP*k for k in range(N_ANCHOR)]
-    anchors=[anchor_surface(ang,s) for ang in angles]
+    anchors=[anchor_surface(ang,s,dev) for ang in angles]
     #landing anchor referenced
     ring_th, ring_z=ring_about(plan, off)  # annulus height against the angle about the CUFF axis
     zring=lambda t: np.interp(np.mod(t,2*np.pi), ring_th, ring_z, period=2*np.pi)
@@ -154,11 +173,11 @@ def main():
     sd=lambda P: np.array([dist.EvaluateFunction(p) for p in P])
     radial = lambda P: np.linalg.norm((P - c) - np.outer((P - c) @ n, n), axis=1)
     # COMPLIANT ANCHORS: beam centre lines (final = deployed, stress-free), ONE common inward start shift
-    arm_r, ball_r = ARM_D / 2 * s, BALL_D / 2 * s
+    arm_r, ball_r = (float(dev["arm_r"]) * s, float(dev["ball_r"]) * s) if dev is not None else (ARM_D / 2 * s, BALL_D / 2 * s)
     ball = trimesh.creation.icosphere(subdivisions=2, radius=ball_r)
     C, B, ER, ET, shifts = [], [], [], [], []
     for ang in angles:
-        P = anchor_path(ang) * s
+        P = anchor_path(ang,dev) * s
         arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
         ne = max(int(round(arc[-1] / (cfg.ANCHOR_ELEM * s))), 4); ss = np.linspace(0, arc[-1], ne + 1)
         Cd = np.stack([np.interp(ss, arc, P[:, i]) for i in range(3)], 1)       # resampled centre line, last node = ball centre
@@ -217,7 +236,7 @@ def main():
              shift=shift, arm_mask=arm_mask, cuff_mask=cuff_mask, **{f"C{k}": C[k] for k in range(N_ANCHOR)}, **{f"B{k}": B[k] for k in range(N_ANCHOR)},
              **{f"er{k}": ER[k] for k in range(N_ANCHOR)}, **{f"et{k}": ET[k] for k in range(N_ANCHOR)})
     T = np.eye(4); T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = e1, e2, n, c - z_shift * n          # device -> heart (final)
-    info = dict(id=a.id, size_mm=size, note=note, scale=s, landing="anchor-referenced", clearance_mm=a.clearance, z_shift_device_mm=z_shift,
+    info = dict(id=a.id, device=a.device or "replica STL (frozen stage 0)",size_mm=size, note=note, scale=s, landing="anchor-referenced", clearance_mm=a.clearance, z_shift_device_mm=z_shift,
                 ventricular_of_widest_band_mm=z_mid - z_shift, anchor_planned_clearance_mm=planned, anchor_angles_deg=angles,
                 oversizing_pct=100 * (size / plan["d_perim_mm"] - 1), expander_r_widest_mm=float(prof[:, 0].max()), sizing_phase=cfg.SIZING_PHASE,
                 axis_rule=a.axis, axis_offset_e1e2_mm=off.tolist(), crimp_cuff=crimp, crimp_cuff_plan=crimp_plan, anchor_start_shift_mm=shift, arm_r_mm=arm_r, ball_r_mm=ball_r,
