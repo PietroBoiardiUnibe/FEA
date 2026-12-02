@@ -8,7 +8,7 @@ Writes: deploy_<level>_<tag>/post/paraview/  wall.pvd, frame.pvd, skin.pvd (+ sk
 
 Wall   point data: U (mm, vector), U_mag_mm, CPRESS_kPa (contact pressure) | cell data (last element-output frame <= t): LE_maxP_pct, VM_kPa, SED_kPa, J
 Frame  point data: U, U_mag_mm | cell data: LE_maxP_pct (max principal log strain), Mises_MPa, transformed (1 if LE > sL_S / E_A)
-Skin / skirt point data: U, U_mag_mm.  Anchors: tubes (arm radius) + balls along the deformed beam centre lines (as 15).
+Skin / skirt point data: U, U_mag_mm.  Anchors: tubes (arm radius) along the deformed beam centre lines, coloured by bending strain; rigid contact balls not drawn (tip = NaN, grey).
 Stage-0 runs (no frame): envelope.pvd = the driven device envelope (03 cuff.vtp, node labels 2,000,001 ...), so both BCs show their device side.
 """
 import argparse
@@ -53,7 +53,8 @@ def curvature(C):
     k[1:-1] = np.linalg.norm(t[1:] - t[:-1], axis=1) / (0.5 * (l[:-1] + l[1:])); k[0], k[-1] = k[1], k[-2]; return k
 
 def anchor_polydata(Cd,Cs,arm_r,ball_r,t_arm=ANCHOR_T,E_arm=ANCHOR_E_REAL):
-    """tubes and balls of the deformed anchors (Cd) with bending strain/stress vs stress-free shapes (Cs); last node is the ball centre"""
+    """tubes of the deformed anchors (Cd) with bending strain/stress vs stress-free shapes (Cs); last node is the ball centre.
+    The rigid contact ball is NOT drawn (a numerical contact device, misleading as geometry): the arm inside the ball radius is rigid -> NaN (grey)."""
     app=vtk.vtkAppendPolyData()
     for k, (P,P0) in enumerate(zip(Cd,Cs)):
         eps=np.abs(curvature(P)-curvature(P0))*t_arm/2; eps[np.linalg.norm(P0-P0[-1],axis=1)<ball_r]=np.nan
@@ -65,12 +66,8 @@ def anchor_polydata(Cd,Cs,arm_r,ball_r,t_arm=ANCHOR_T,E_arm=ANCHOR_E_REAL):
         for nm, v in (("bend_strain_pct", 100 * eps[:-1]), ("bend_stress_MPa", E_arm * eps[:-1])):
             arr=numpy_to_vtk(np.ascontiguousarray(v,dtype=np.float32),deep=True); arr.SetName(nm);pl.GetPointData().AddArray(arr)
         tube=vtk.vtkTubeFilter(); tube.SetInputData(pl); tube.SetRadius(arm_r); tube.SetNumberOfSides(16); tube.CappingOn(); tube.Update()
-        ball = vtk.vtkSphereSource(); ball.SetCenter(*P[-1]); ball.SetRadius(ball_r); ball.SetThetaResolution(20); ball.SetPhiResolution(14); ball.Update()
-        b=ball.GetOutput()
-        for nm in ("bend_strain_pct","bend_stress_MPa"):
-            arr = numpy_to_vtk(np.full(b.GetNumberOfPoints(), np.nan, np.float32), deep=True); arr.SetName(nm); b.GetPointData().AddArray(arr)
-        for part in (tube.GetOutput(), b):
-            arr = numpy_to_vtk(np.full(part.GetNumberOfCells(), k, np.int32), deep=True); arr.SetName("anchor"); part.GetCellData().AddArray(arr); app.AddInputData(part)
+        part=tube.GetOutput()
+        arr = numpy_to_vtk(np.full(part.GetNumberOfCells(), k, np.int32), deep=True); arr.SetName("anchor"); part.GetCellData().AddArray(arr); app.AddInputData(part)
     app.Update(); return app.GetOutput()
 
 
