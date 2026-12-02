@@ -18,6 +18,8 @@ Method (every step is general; the search windows in DEV are device-specific and
   8 paddles   straight members (02d tip sweeps): Y junction -> paddle end, stem width; the knobs (delivery-catheter interface) are ignored
   9 anchors   centre line from the root on the inner frame to the tip; the flattened tip is cut (SIMPLIFIED) and a RIGID BALL is put at the
               end as in the replica (02b radii, far side of the ball = measured tip); beams / skins / balls are written by 02b + 03
+  9b arm section MEASURED: per anchor + station, metal within +-0.12 mm of the plane normal to the arm: t = extent in the bending (r-z) plane,
+              b = circumferential width (robust p2-p98 / 0.96); medians -> anchors.npz arm_t / arm_b (package scale) -> EI = E b t^3 / 12
  10 package   ISOTROPIC scale size/size_scan; scan -> natural (atrium up) -> package (rot_deg 90, z_pkg = z0 - z_nat): z0 puts the room-skin
               widest band at the replica (STL) widest-band height, so package coordinates are comparable between devices
  11 skirt     SYNTHETIC (replica rule, Bressloff's paper PET): fabric mid-surface on the inner face of the outer struts + 1 mm room skin
@@ -287,6 +289,25 @@ def centre_line_by_angle(r, z, thf, cen, a0, a1, n=120):
     return np.array(out)
 
 
+def anchor_section(ra, za, ta, unit, Ac, L, N, root_skip=1.5, tip_skip=1.6, ds=0.25, half=0.12):
+    """ARM CROSS-SECTION of the anchors (scan scale): per anchor and per station along the centre line (root and flattened tip excluded), the
+    metal points within +-half mm of the plane normal to the arm tangent -> t = extent along the in-plane (r-z) normal = thickness in the bending
+    plane of the J-arm, b = circumferential extent = width; robust extent (p98 - p2) / 0.96 (as the strut thickness). Median per anchor, then
+    median over the anchors in the field of view (robust to a partially visible anchor)."""
+    rows = []
+    for s0 in np.arange(root_skip, L[-1] - tip_skip, ds):
+        i = int(np.searchsorted(L, s0)); p0 = Ac[i, :2]; tg = Ac[min(i + 2, len(Ac) - 1), :2] - Ac[max(i - 2, 0), :2]; tg /= np.linalg.norm(tg)
+        rel = np.c_[ra - p0[0], za - p0[1]]; along, across = rel @ tg, rel @ np.array([-tg[1], tg[0]])
+        for k in range(N):
+            sel = (np.abs(along) < half) & (unit == k) & (np.abs(across) < 1.2)
+            if sel.sum() >= 30:
+                circ = np.radians(ta[sel] - np.median(ta[sel])) * ra[sel]
+                rows.append((k, (np.percentile(across[sel], 98) - np.percentile(across[sel], 2)) / 0.96, (np.percentile(circ, 98) - np.percentile(circ, 2)) / 0.96))
+    R_ = np.array(rows); per = np.array([np.median(R_[R_[:, 0] == k, 1:], axis=0) for k in range(N) if (R_[:, 0] == k).any()])
+    return float(np.median(per[:, 0])), float(np.median(per[:, 1])), dict(anchors_measured=int(len(per)), sections=int(len(R_)), per_anchor_t_b=per.tolist(),
+                                                                          t_p10_p90=np.percentile(R_[:, 1], [10, 90]).tolist(), b_p10_p90=np.percentile(R_[:, 2], [10, 90]).tolist())
+
+
 def load_module(name):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py")); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     return mod
@@ -356,6 +377,9 @@ def main():
     k_end = np.flatnonzero(L <= L[-1] - tip_cut)[-1]; An = Ac[:k_end + 1]
     print(f"9 anchors: centre line {len(An)} pts, arm length {L[k_end]:.2f} mm (scan scale; {tip_cut} mm flattened tip cut), root r {An[0, 0]:.2f} z {An[0, 1]:.2f}, "
           f"tip r {An[-1, 0]:.2f} z {An[-1, 1]:.2f}, angular drift {np.ptp(An[:, 2]):.2f} deg")
+    arm_t_s, arm_b_s, arm_qc = anchor_section(r[ma], z[ma], ta, (th_rel[ma] // step).astype(int), Ac, L, N)   # 9b measured arm section (bending stiffness)
+    print(f"9b anchor arm section: t {arm_t_s:.3f} mm (bending plane) x b {arm_b_s:.3f} mm (width), scan scale; {arm_qc['anchors_measured']} anchors, "
+          f"{arm_qc['sections']} sections, t p10-p90 {arm_qc['t_p10_p90'][0]:.3f}-{arm_qc['t_p10_p90'][1]:.3f} mm")
     # ---- natural + package frames, isotropic scale, z0 by the room-skin widest band (replica STL reference)
     zn = lambda zz: -sc * np.asarray(zz)                                # natural: atrium up (paddles at the top)
     prof_o, prof_i = fd.Profile(sc * Co[:, 0], zn(Co[:, 1])), fd.Profile(sc * Ci[:, 0], zn(Ci[:, 1]))
@@ -388,7 +412,8 @@ def main():
     tip_full = fd.to_pkg(np.c_[sc * Ac[-1, 0] * np.cos(np.radians(Ac[-1, 2])), sc * Ac[-1, 0] * np.sin(np.radians(Ac[-1, 2])), zn(Ac[-1, 1])], rot, z0)[0]
     ball_c = tip_full - ball_r * tng                                    # far side of the ball = measured tip
     np.savez(out / "anchors.npz", path=path, ball_c=ball_c, ball_r=ball_r, arm_r=arm_r, angle0_deg=rot, angles_deg=np.array([(rot + step * k) % 360 for k in range(N)]),
-             n=N, source="microCT centre line (root on the inner frame -> tip), flattened tip cut, ARTIFICIAL ball (replica radius)")
+             n=N, source="microCT centre line (root on the inner frame -> tip), flattened tip cut, ARTIFICIAL ball (replica radius)",
+             arm_t=sc * arm_t_s, arm_b=sc * arm_b_s)                   # MEASURED arm section (package scale): EI = E b t^3 / 12 (03 / cfg.ANCHOR_E_EFF)
     # ---- skirt + room skin (SYNTHETIC, replica rule) on the CT outer profile
     s_lo, s_hi = 0.4, float(prof_o.s[-1]); nth = N * 2 * int(round(2 * np.pi * float(prof_o.r.max()) / a.hs / (2 * N)))
 
@@ -424,13 +449,14 @@ def main():
     qc["skirt"] = dict(elements=int(len(Qs)), skin_nodes=int(len(Xk)), skin_r_max_mm=float(np.hypot(Xk[:, 0], Xk[:, 1]).max()))
     qc["sizes_44"] = dict(T_out=T_out, T_in=T_in, W_out_p50=sc * qc["outer"]["width_scan_mm"]["p50"], W_in_p50=sc * qc["inner"]["width_scan_mm"]["p50"],
                           outer_face_d_mm=sc * qc["profiles"]["outer_face_d_scan_mm"], paddle=dict(len=sc * pad["len"], W=sc * pad["W"], lean_deg=pad["lean_deg"]),
-                          anchor_arm_len=sc * float(L[k_end]), ball_r=ball_r, arm_r=arm_r)
+                          anchor_arm_len=sc * float(L[k_end]), ball_r=ball_r, arm_r=arm_r, anchor_arm_t=sc * arm_t_s, anchor_arm_b=sc * arm_b_s)
+    qc["anchor_section_scan_mm"] = dict(t=arm_t_s, b=arm_b_s, **arm_qc)
     ok = (ax_qc["sym_median_mm"] < 0.08 and min(qc[k]["metal_within_0p15mm_of_struts_pct"] for k in ("outer", "inner")) > 90
           and min(qc[k]["units"]["unit_agreement_mean"] for k in ("outer", "inner")) > 0.75 and qc["node_estimate_02d"]["nodes_NL3"] < 140000)
     qc["verdict"] = "PASS" if ok else "CHECK"
     meta = dict(name=a.out, source=f"microCT segmentation {Path(a.seg).name} (z {a.z[0]}-{a.z[1]} mm = lower stent, {a.size_scan:g} mm device)", size_mm=a.size,
                 size_scan_mm=a.size_scan, scale_isotropic=sc, symmetry_N=N, strut_T=dict(outer=T_out, inner=T_in), device_windows=DEV, mask_sigma_px=MASK_SIGMA,
-                measured=["frame strut pattern (fold of all visible units, majority vote)", "profiles", "strut widths", "thickness per frame", "paddle stems", "anchor centre lines"],
+                measured=["frame strut pattern (fold of all visible units, majority vote)", "profiles", "strut widths", "thickness per frame", "paddle stems", "anchor centre lines", "anchor arm cross-section (t, b)"],
                 synthetic=["skirt = replica rule on the CT outer profile (PET, Bressloff)", "room skin = fabric + 1 mm", "anchor balls (replica radius, artificial)",
                            "anchor arm contact radius (replica)"], simplified=["paddle knobs ignored (straight paddle stems)", f"anchor flattened tip ({tip_cut} mm) cut",
                            "struts on two surfaces of revolution (scan mid-surface offset p5-p95 ~ +-0.2 mm)", "constant width per strut (median mid-span)"],
