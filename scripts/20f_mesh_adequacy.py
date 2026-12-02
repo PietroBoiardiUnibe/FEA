@@ -70,7 +70,7 @@ def main():
         ax.set_title(f"{m.replace('frame_hex_', '')}{'  (chosen)' if i == ich else ''}\n{lab[i].replace(chr(10), ', ')}\n{q['hex']:,} hex / {q['nodes']:,} nodes",
                      fontsize=9.5, color=COL[i], loc="left", weight="bold" if i == ich else "normal")
     # decision QoIs bars and convergence line, +-5 % band around the finest mesh
-    x=np.array([q["across_W"] for w in Q])
+    x=np.array([q["across_W"] for q in Q])
     for j, (t,u,v) in enumerate(dec):
         ax = fig.add_subplot(g[1, j]); r = v[ref]
         ax.axhspan(r * (1 - TOL), r * (1 + TOL), color=BAND, zorder=0)

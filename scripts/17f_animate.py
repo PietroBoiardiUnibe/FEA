@@ -62,10 +62,10 @@ def main():
         if "anchors" in M:  # anchors coloured by bending strain at the arm surface (ball = grey)
             an=M["anchors"]
             if "bend_strain_pct" in an.point_data:
-                pl.add_mesh(an,scalar="bend_strain_pct",cmap="Greens", clim=(0, emax), nan_color="#7a7a74", show_scalar_bar=bars,
+                pl.add_mesh(an,scalars="bend_strain_pct",cmap="Greens", clim=(0, emax), nan_color="#7a7a74", show_scalar_bar=bars,
                             scalar_bar_args=dict(title="anchor bend. strain (%)", vertical=True, position_x=0.07, position_y=0.1, height=0.35, width=0.05))
-                            else:
-                                pl.add_mesh(an,color="#7a7a74")
+            else:
+                pl.add_mesh(an,color="#7a7a74")
         if "skin" in M and not v["cut"]:
             pl.add_mesh(M["skin"].extract_surface(), color="#1baf7a", opacity=0.25)
         pl.camera_position = [tuple(v["pos"]), tuple(o), tuple(v["up"])]; pl.camera.zoom(1.25)
