@@ -43,6 +43,8 @@ def main():
     S = {p: series(pvdir / f"{p}.pvd") for p in ("wall", "frame", "envelope", "skin", "anchors") if (pvdir / f"{p}.pvd").exists()}
     n = len(S["wall"]); end = {p: pv.read(s[-1][1]) for p, s in S.items()}
     umax = a.umax or float(np.percentile(end["wall"]["U_mag_mm"], 99)) or 1.0
+    eb=np.asarray(end["anchors"].point_data["bend_strain_pct"]) if "anchors" in end and "bend_strain_pct" in end["anchors"].point_data else np.zeros(1)
+    emax = max(float(np.nanmax(eb)) if np.isfinite(eb).any() else 0.0, 0.1) # anchor strain colour limit: end-state max (fixed for the run)
     views = dict(side=dict(pos=o + 160 * e1, up=ez, cut=True), axial=dict(pos=o + 160 * ez, up=e1, cut=False))
 
     def scene(pl, M, t, bars):
@@ -57,8 +59,13 @@ def main():
                         scalar_bar_args=dict(title="frame LE max princ. (%)", vertical=True, position_x=0.88, position_y=0.1, height=0.35, width=0.05), **kw)
         if "envelope" in M:                                                    # stage 0: the prescribed envelope (no frame)
             pl.add_mesh(M["envelope"].extract_surface(), color="#eb6834", opacity=0.6)
-        if "anchors" in M:
-            pl.add_mesh(M["anchors"], color="#7a7a74")
+        if "anchors" in M:  # anchors coloured by bending strain at the arm surface (ball = grey)
+            an=M["anchors"]
+            if "bend_strain_pct" in an.point_data:
+                pl.add_mesh(an,scalar="bend_strain_pct",cmap="Greens", clim=(0, emax), nan_color="#7a7a74", show_scalar_bar=bars,
+                            scalar_bar_args=dict(title="anchor bend. strain (%)", vertical=True, position_x=0.07, position_y=0.1, height=0.35, width=0.05))
+                            else:
+                                pl.add_mesh(an,color="#7a7a74")
         if "skin" in M and not v["cut"]:
             pl.add_mesh(M["skin"].extract_surface(), color="#1baf7a", opacity=0.25)
         pl.camera_position = [tuple(v["pos"]), tuple(o), tuple(v["up"])]; pl.camera.zoom(1.25)

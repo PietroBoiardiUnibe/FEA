@@ -26,6 +26,7 @@ def load(name):
 
 m13, m15 = load("13_fields"), load("15_anchor_series")
 LE_START = 350.0 / 54440.0
+ANCHOR_T,ANCHOR_E_REAL=0.5, 50_000.0 # mm, MPa: the assumed arm section behind cfg.ANCHOR_E_EFF (0.5 x 1.0 mm nitinol, E 50 GPa); TBD microCT
 
 def ugrid(P,conn,vtype,cell,point):
     g=vtk.vtkUnstructuredGrid(); pts=vtk.vtkPoints(); pts.SetData(numpy_to_vtk(np.ascontiguousarray(P),deep=True)); g.SetPoints(pts)
@@ -45,6 +46,34 @@ def write(obj,path):
 def pvd(path, items):
     path.write_text('<?xml version="1.0"?>\n<VTKFile type="Collection" version="0.1">\n<Collection>\n'
                     + "\n".join(f'<DataSet timestep="{t:.6g}" file="{f}"/>' for t, f in items) + "\n</Collection>\n</VTKFile>\n")
+
+def curvature(C):
+    """discrete curvature (1/mm) at every centre-line node: turning of the unit tangent per mean segment length (ends copy their neighbour)"""
+    d=np.diff(C,axis=0); l=np.linalg.norm(d,axis=1); t=d/l[:,None]; k=np.zeros(len(C))
+    k[1:-1] = np.linalg.norm(t[1:] - t[:-1], axis=1) / (0.5 * (l[:-1] + l[1:])); k[0], k[-1] = k[1], k[-2]; return k
+
+def anchor_polydata(Cd,Cs,arm_r,ball_r):
+    """tubes and balls of the deformed anchors (Cd) with bending strain/stress vs stress-free shapes (Cs); last node is the ball centre"""
+    app=vtk.vtkAppendPolyData()
+    for k, (P,P0) in enumerate(zip(Cd,Cs)):
+        eps=np.abs(curvature(P)-curvature(P0))*ANCHOR_T/2; eps[np.linalg.norm(P0-P0[-1],axis=1)<ball_r]=np.nan
+        pts=vtk.vtkPoints(); pts.SetData(numpy_to_vtk(np.ascontiguousarray(P[:-1]), deep=True))
+        line=vtk.vtkPolyLine(); line.getPointIds().SetNumberOfIds(len(P)-1)
+        for i in range(len(P)-1):
+            line.GetPointIds().SetId(i,i)
+        cells=vtk.vtkCellArray(); cells.InsertNextCells(line); pl=vtk.vtkPolyData(); pl.SetPoints(pts); pl.SetLines(cells)
+        for nm, v in (("bend_strain_pct", 100 * eps[:-1]), ("bend_stress_MPa", ANCHOR_E_REAL * eps[:-1])):
+            arr=numpy_to_vtk(np.ascontiguousarray(v,dtype=np.float32),deep=True); arr.SetName(nm);pl.GetPointData().AddArray(arr)
+            tube=vtk.vtkTubeFilter(); tube.SetInputData(pl); tube.SetRadius(ball_r); tube.SetNumberOfSides(16); tube.CappingOn(); tube.Update()
+            ball = vtk.vtkSphereSource(); ball.SetCenter(*P[-1]); ball.SetRadius(ball_r); ball.SetThetaResolution(20); ball.SetPhiResolution(14); ball.Update()
+            b=ball.GetOutput()
+            for nm in ("bend_strain_pct","bend_stress_MPa"):
+                arr = numpy_to_vtk(np.full(b.GetNumberOfPoints(), np.nan, np.float32), deep=True); arr.SetName(nm); b.GetPointData().AddArray(arr)
+        for part in (tube.GetOutput(), b):
+            arr = numpy_to_vtk(np.full(part.GetNumberOfCells(), k, np.int32), deep=True); arr.SetName("anchor"); part.GetCellData().AddArray(arr); app.AddInputData(part)
+    app.Update(); return app.GetOutput()
+
+
 
 def part_rows(lab,conn):
     """element connectivity in node LABELS-> local point ids + the result rows of those points"""
@@ -93,8 +122,7 @@ def main():
                 cell = dict(LE_maxP_pct=100 * le, Mises_MPa=Z["frame_Smises"][kd][fmap], transformed=(le > LE_START).astype(float))
             write(ugrid(P0 + Up, loc, vt, cell, dict(U=Up, U_mag_mm=np.linalg.norm(Up, axis=1))), out / f"{nm}_{f:04d}.vtu"); col[nm].append((tf, f"{nm}_{f:04d}.vtu"))
         if anc:
-            write(m15.frame_polydata([C0 + U[i] for C0, i in anc], float(AB["arm_r"]), float(AB["ball_r"])), out / f"anchors_{f:04d}.vtp"); col["anchors"].append((tf, f"anchors_{f:04d}.vtp"))
-    for k, items in col.items():
+            write(anchor_polydata([C0 + U[i] for C0, i in anc], [AB[f"C{k}"] for k in range(len(anc))], float(AB["arm_r"]), float(AB["ball_r"])), out / f"anchors_{f:04d}.vtp"); col["anchors"].append((tf, f"anchors_{f:04d}.vtp"))
         pvd(out / f"{k}.pvd", items)
     print(f"{name}: {len(t)} frames -> {out} ({', '.join(f'{k}.pvd' for k in col)})")
 
