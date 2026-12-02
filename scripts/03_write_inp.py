@@ -157,6 +157,13 @@ def support_blocks(X10,ids,A,N,weight,k_area,nbin=8):
     w.append("*BOUNDARY\nSPR_G, ENCASTRE")
     return w, int(keep.sum()), float((k_area*A).sum())
 
+def anchor_E_eff(AB):
+    """E_eff of the circular beam section (r = arm_r) with the bending stiffness of the MEASURED arm section: E_A b t^3 / 12 = E_eff pi r^4 / 4
+    (02e 9b -> 02b arm_t, arm_b; invariant under isotropic device scaling). Replica (no measured section): cfg.ANCHOR_E_EFF."""
+    if "arm_t" in AB.files:
+        return cfg.NITI_SE["E_A"] * float(AB["arm_b"]) * float(AB["arm_t"]) ** 3 / (3 * np.pi * float(AB["arm_r"]) ** 4)
+    return cfg.ANCHOR_E_EFF
+
 def anchor_blocks(AB):
     """Compliant anchors deform under bending in FEA: per anchor a B31 beam along the deployed centre line, started shifted radially inward by ONE common shift,
     and a rigid ball (SFM3D3 surface, *RIGID BODY on the tip node) with the mass and rotary inertia of a solid nitinol sphere.
@@ -207,7 +214,7 @@ def anchor_blocks(AB):
     w+=["*ELSET, ELSET=ANC_B"]+[", ".join(f"ANC{k}_B" for k in range(nA))]
     w+=["*ELSET, ELSET=BALL_E"]+[", ".join(f"BALL{k}_E" for k in range(nA))]
     w+=["*SURFACE,TYPE=ELEMENT, NAME=SKIN_SURF","SKIN_E, SPOS"]+(["*SURFACE, TYPE=ELEMENT, NAME=SKINARM_SURF","SKIN_ARM, SPOS"] if skin_arm else []) + ["*SURFACE,TYPE=ELEMENT, NAME=BALL_SURF","BALL_E, SPOS"]
-    w+=["*MATERIAL, NAME=NITI_EQ","*DENSITY",f"{cfg.NITI_DENSITY:g},","*ELASTIC",f"{cfg.ANCHOR_E_EFF:g}, {cfg.ANCHOR_NU:g}",f"*DAMPING, ALPHA={cfg.ANCHOR_ALPHA:g}"]
+    w+=["*MATERIAL, NAME=NITI_EQ","*DENSITY",f"{cfg.NITI_DENSITY:g},","*ELASTIC",f"{anchor_E_eff(AB):g}, {cfg.ANCHOR_NU:g}",f"*DAMPING, ALPHA={cfg.ANCHOR_ALPHA:g}"]
     return w,bc,(nid-ANC_N0)+(bnid-BALL_N0)+ (snid-SKIN_N0)
 
 
@@ -308,7 +315,7 @@ def main():
     if anchors:
         blocks,root_bc,n_anc=anchor_blocks(np.load(anchors))
         w+=blocks
-        print(f"compliant anchors: {len(root_bc)} B31 beams + rigid balls, E_eff {cfg.ANCHOR_E_EFF:g} MPa, alpha {cfg.ANCHOR_ALPHA:g}/s, {n_anc:,} nodes")
+        print(f"compliant anchors: {len(root_bc)} B31 beams + rigid balls, E_eff {anchor_E_eff(np.load(anchors)):g} MPa, alpha {cfg.ANCHOR_ALPHA:g}/s, {n_anc:,} nodes")
 
     def material_lines(name,m):
         w_=[f"*MATERIAL, NAME={name}","*DENSITY",f"{cfg.DENSITY:g},"]
@@ -387,7 +394,7 @@ def main():
             "time": {"ramp_s": ramp, "hold_s": hold, "dt_target_s": dt,"time_scale":s_t}, "friction": a.friction,"penalty_scale":a.penalty,"element_output":{"keys":"ESEDEN,EVOL,S,LE,ELASE,EMSF","interval":cfg.ELEM_OUT_INTERVAL},"tag":a.tag, "expander_node0": EXP_NODE0,
             "device":str(device),"anchors":str(anchors or ""), "cuff_wall_contact": a.contact,"axis_rule":dev_rec.get("axis_rule","mec"),"axis_offset_e1e2_mm":dev_rec.get("axis_offset_e1e2_mm",[0.0,0.0]),
             "n_device_nodes":len(E)+n_anc,
-            "anchor_model":{"E_eff_MPa":cfg.ANCHOR_E_EFF,"nu":cfg.ANCHOR_NU,"alpha":cfg.ANCHOR_ALPHA,"density":cfg.NITI_DENSITY} if anchors else None}
+            "anchor_model":{"E_eff_MPa":anchor_E_eff(np.load(anchors)) if anchors else None,"section":"measured (02e 9b)" if anchors and "arm_t" in np.load(anchors).files else "assumed (replica)","nu":cfg.ANCHOR_NU,"alpha":cfg.ANCHOR_ALPHA,"density":cfg.NITI_DENSITY} if anchors else None}
     
     (out / f"{name}_info.json").write_text(json.dumps(info, indent=1))
     print(f"wrote {out / (name + '.inp')} ({(out / (name + '.inp')).stat().st_size / 1e6:.1f} MB)")

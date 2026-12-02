@@ -52,17 +52,17 @@ def curvature(C):
     d=np.diff(C,axis=0); l=np.linalg.norm(d,axis=1); t=d/l[:,None]; k=np.zeros(len(C))
     k[1:-1] = np.linalg.norm(t[1:] - t[:-1], axis=1) / (0.5 * (l[:-1] + l[1:])); k[0], k[-1] = k[1], k[-2]; return k
 
-def anchor_polydata(Cd,Cs,arm_r,ball_r):
+def anchor_polydata(Cd,Cs,arm_r,ball_r,t_arm=ANCHOR_T,E_arm=ANCHOR_E_REAL):
     """tubes and balls of the deformed anchors (Cd) with bending strain/stress vs stress-free shapes (Cs); last node is the ball centre"""
     app=vtk.vtkAppendPolyData()
     for k, (P,P0) in enumerate(zip(Cd,Cs)):
-        eps=np.abs(curvature(P)-curvature(P0))*ANCHOR_T/2; eps[np.linalg.norm(P0-P0[-1],axis=1)<ball_r]=np.nan
+        eps=np.abs(curvature(P)-curvature(P0))*t_arm/2; eps[np.linalg.norm(P0-P0[-1],axis=1)<ball_r]=np.nan
         pts=vtk.vtkPoints(); pts.SetData(numpy_to_vtk(np.ascontiguousarray(P[:-1]), deep=True))
         line=vtk.vtkPolyLine(); line.GetPointIds().SetNumberOfIds(len(P)-1)
         for i in range(len(P)-1):
             line.GetPointIds().SetId(i,i)
         cells=vtk.vtkCellArray(); cells.InsertNextCell(line); pl=vtk.vtkPolyData(); pl.SetPoints(pts); pl.SetLines(cells)
-        for nm, v in (("bend_strain_pct", 100 * eps[:-1]), ("bend_stress_MPa", ANCHOR_E_REAL * eps[:-1])):
+        for nm, v in (("bend_strain_pct", 100 * eps[:-1]), ("bend_stress_MPa", E_arm * eps[:-1])):
             arr=numpy_to_vtk(np.ascontiguousarray(v,dtype=np.float32),deep=True); arr.SetName(nm);pl.GetPointData().AddArray(arr)
         tube=vtk.vtkTubeFilter(); tube.SetInputData(pl); tube.SetRadius(arm_r); tube.SetNumberOfSides(16); tube.CappingOn(); tube.Update()
         ball = vtk.vtkSphereSource(); ball.SetCenter(*P[-1]); ball.SetRadius(ball_r); ball.SetThetaResolution(20); ball.SetPhiResolution(14); ball.Update()
@@ -99,8 +99,10 @@ def main():
     if "frame" in parts and "dev_times" in Z.files:
         srt = np.argsort(Z["frame_field_el"]); fmap = srt[np.searchsorted(Z["frame_field_el"][srt], Z["frame_el"])]   # frame_el order -> field rows
     anc = None
-    if info.get("anchors") and Path(info["anchors"]).exists() and len(Z["anc_nodes"]):
-        AB = np.load(info["anchors"]); nA, sh, nid, anc = int(AB["n"]), float(AB["shift"]), m15.ANC_N0, []
+    ap_ = run / Path(info.get("anchors") or "x").parent.name / "anchors_beam.npz"          # the run tree's own device package (portable), else the recorded path
+    if info.get("anchors") and (ap_.exists() or Path(info["anchors"]).exists()) and len(Z["anc_nodes"]):
+        AB = np.load(ap_ if ap_.exists() else info["anchors"]); nA, sh, nid, anc = int(AB["n"]), float(AB["shift"]), m15.ANC_N0, []
+        t_arm, E_arm = (float(AB["arm_t"]), cfg.NITI_SE["E_A"]) if "arm_t" in AB.files else (ANCHOR_T, ANCHOR_E_REAL)   # measured section (02e 9b), else assumed
         for k in range(nA):
             C0 = AB[f"C{k}"] - sh * AB[f"er{k}"]; anc.append((C0, np.searchsorted(lab, np.arange(nid + 1, nid + 1 + len(C0))))); nid += len(C0)
     col = {k: [] for k in ["wall"] + list(parts) + (["anchors"] if anc else [])}
@@ -122,7 +124,7 @@ def main():
                 cell = dict(LE_maxP_pct=100 * le, Mises_MPa=Z["frame_Smises"][kd][fmap], transformed=(le > LE_START).astype(float))
             write(ugrid(P0 + Up, loc, vt, cell, dict(U=Up, U_mag_mm=np.linalg.norm(Up, axis=1))), out / f"{nm}_{f:04d}.vtu"); col[nm].append((tf, f"{nm}_{f:04d}.vtu"))
         if anc:
-            write(anchor_polydata([C0 + U[i] for C0, i in anc], [AB[f"C{k}"] for k in range(len(anc))], float(AB["arm_r"]), float(AB["ball_r"])), out / f"anchors_{f:04d}.vtp"); col["anchors"].append((tf, f"anchors_{f:04d}.vtp"))
+            write(anchor_polydata([C0 + U[i] for C0, i in anc], [AB[f"C{k}"] for k in range(len(anc))], float(AB["arm_r"]), float(AB["ball_r"]), t_arm, E_arm), out / f"anchors_{f:04d}.vtp"); col["anchors"].append((tf, f"anchors_{f:04d}.vtp"))
     for k, items in col.items():
         pvd(out / f"{k}.pvd", items)
     print(f"{name}: {len(t)} frames -> {out} ({', '.join(f'{k}.pvd' for k in col)})")

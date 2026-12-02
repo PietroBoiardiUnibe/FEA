@@ -6,12 +6,13 @@ Units everywhere:
 mm, tonne, s, N, MPa  (density in t/mm3, stiffness per area in N/mm3).
 """
 
+import os
 from pathlib import Path
 
 # paths
 DATA=Path(r"C:\data\Inselspital_Dataset\rh100")
 FEA=DATA/"deploy"/"FEA"
-RUNS=FEA/"runs"
+RUNS=Path(os.environ["FEA_RUNS"]) if os.environ.get("FEA_RUNS") else FEA/"runs"   # $env:FEA_RUNS = an archived runs tree (same scripts, no edits)
 SCRIPTS=Path(r"C:\Users\boiar\OneDrive - Universitaet Bern\Master Thesis Pietro\Code\FEA\scripts")
 SHAPE_SCRIPTS=Path(r"C:\Users\boiar\OneDrive - Universitaet Bern\Master Thesis Pietro\Code\ShapeAnalysis\scripts")
 HEARTS=DATA/"synthetic"/"2026-11-05_pilot" / "meshes" / "vtp" #SSM generated ones
@@ -121,7 +122,7 @@ LANDING_CLEARANCE=1.75 # c(mm) accounts for th emost intr-annular possible landi
 START_CLEAR=0.5 #mm: the started (shifted) anchors sit at least this far inside the blood pool
 ANCHOR_ELEM=0.5 # mm: beam element length = anchor surface edge length
 CUFF_START_GAP=0.3 #mm the crimped cuff starts at least this far inside every anchor arm (anchor cuff contact shall be modelled)
-ANCHOR_E_EFF=319.8 # MPa : circular section r 1.2 s with the bending stiffness EI of a nitinol strut 0.5 x 1.0 mm of (E=50 GPa), so EI=521 N mm2
+ANCHOR_E_EFF=319.8 # MPa, REPLICA / stage 0 only (assumed 0.5 x 1.0 mm strut, E 50 GPa, EI 521 N mm2). A device package with a MEASURED arm section (02e 9b: arm_t, arm_b) sets E_eff = E_A b t^3 / (3 pi r^4) in 03
 ANCHOR_NU=0.33 #Nitinol Poisson Ratio (far from incompressibility)
 NITI_DENSITY=6.45e-9 # t/mm3 (6.45 g/cm3)
 ANCHOR_ALPHA=50.0 # 1/s mass-proportional damping (NUMERICAL: zeta ~10 % at the ~40 Hz mass-scaled cantilever mode; dissipates 2e-4 of the external work)

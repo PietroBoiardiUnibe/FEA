@@ -234,13 +234,15 @@ def main():
     d02.write_expander(out/"cuff.vtp", Xc, quads, Xf)
     np.savez(out / "anchors_beam.npz", n=N_ANCHOR, elem=cfg.ANCHOR_ELEM * s, arm_r=arm_r, ball_r=ball_r, ball_faces=np.asarray(ball.faces),
              shift=shift, arm_mask=arm_mask, cuff_mask=cuff_mask, **{f"C{k}": C[k] for k in range(N_ANCHOR)}, **{f"B{k}": B[k] for k in range(N_ANCHOR)},
-             **{f"er{k}": ER[k] for k in range(N_ANCHOR)}, **{f"et{k}": ET[k] for k in range(N_ANCHOR)})
+             **{f"er{k}": ER[k] for k in range(N_ANCHOR)}, **{f"et{k}": ET[k] for k in range(N_ANCHOR)},
+             **({"arm_t": float(dev["arm_t"]) * s, "arm_b": float(dev["arm_b"]) * s} if dev is not None and "arm_t" in dev else {}))   # measured arm section (02e 9b) x s
     T = np.eye(4); T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = e1, e2, n, c - z_shift * n          # device -> heart (final)
     info = dict(id=a.id, device=a.device or "replica STL (frozen stage 0)",size_mm=size, note=note, scale=s, landing="anchor-referenced", clearance_mm=a.clearance, z_shift_device_mm=z_shift,
                 ventricular_of_widest_band_mm=z_mid - z_shift, anchor_planned_clearance_mm=planned, anchor_angles_deg=angles,
                 oversizing_pct=100 * (size / plan["d_perim_mm"] - 1), expander_r_widest_mm=float(prof[:, 0].max()), sizing_phase=cfg.SIZING_PHASE,
                 axis_rule=a.axis, axis_offset_e1e2_mm=off.tolist(), crimp_cuff=crimp, crimp_cuff_plan=crimp_plan, anchor_start_shift_mm=shift, arm_r_mm=arm_r, ball_r_mm=ball_r,
-                n_cuff_nodes=len(Xc), n_beam_elements=int(arm_mask.size), device_to_world=T.tolist())
+                n_cuff_nodes=len(Xc), n_beam_elements=int(arm_mask.size), device_to_world=T.tolist(),
+                anchor_arm_section_mm=[float(dev["arm_t"]) * s, float(dev["arm_b"]) * s] if dev is not None and "arm_t" in dev else None)
     (out / "device_full.json").write_text(json.dumps(info, indent=1))
     print("wrote", out)
 
