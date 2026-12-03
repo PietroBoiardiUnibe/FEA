@@ -59,7 +59,7 @@ def main():
                         scalar_bar_args=dict(title="frame LE max princ. (%)", vertical=True, position_x=0.88, position_y=0.1, height=0.35, width=0.05), **kw)
         if "envelope" in M:                                                    # stage 0: the prescribed envelope (no frame)
             pl.add_mesh(M["envelope"].extract_surface(), color="#eb6834", opacity=0.6)
-        if "anchors" in M:  # anchors coloured by bending strain at the arm surface (rigid tip inside the contact ball = NaN, grey; ball not drawn)
+        if "anchors" in M:  # anchors coloured by bending strain at the arm surface (ball = grey)
             an=M["anchors"]
             if "bend_strain_pct" in an.point_data:
                 pl.add_mesh(an,scalars="bend_strain_pct",cmap="Greens", clim=(0, emax), nan_color="#7a7a74", show_scalar_bar=bars,
