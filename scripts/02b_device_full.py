@@ -45,14 +45,16 @@ def load_module(name):
     return mod
 
 # anchor geometry
-def anchor_path(theta_deg,dev=None):
+def anchor_path(theta_deg,dev=None,s=1.0):
     """J-arm centre line (root on the ventricular cap-> out under the cuff-> back toward the atrium) + ball centre 2 mm beyond the arm end.
      The measured control polyline is smoothed and resampled at equal arc length.
-     dev = anchors.npz of a device package (02e microCT): its measured centre line + ball centre (package frame), rotated to theta_deg."""
+     dev = anchors.npz of a device package (02e microCT): its measured centre line (x s) + ball centre, rotated to theta_deg.
+     The MEASURED ball keeps its size at every s: centre = s * tip - r_ball * tip_dir (far side of the ball = scaled measured tip)."""
     if dev is not None:
         a= np.radians(theta_deg - float(dev["angle0_deg"]));R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1.0]])
-        P,bc=np.asarray(dev["path"],float), np.asarray(dev["ball_c"],float)
-        inside=np.linalg.norm(P-bc,axis=1)<float(dev["ball_r"]) # scanned arm points inside the (rigid, artificial) ball
+        P, rb = s * np.asarray(dev["path"], float), float(dev["ball_r"])
+        bc = s * np.asarray(dev["tip"], float) - rb * np.asarray(dev["tip_dir"], float) if "tip" in dev else s * np.asarray(dev["ball_c"], float)
+        inside=np.linalg.norm(P-bc,axis=1)<rb # scanned arm points inside the rigid ball
         i_in=int(np.argmax(inside)) if inside.any() else len(P) # the arm ENDS where it enters the ball
         return np.vstack([P[:i_in], bc[None]]) @ R.T                               # ... then straight to the ball centre (no fold-back past the tip)
     P = np.array([(r, Z_NAT_TO_PKG - z) for r, z in ANCHOR_PATH_NAT], float)
@@ -96,7 +98,7 @@ def anchor_surface(theta_deg,s,dev=None):
     """closed anchor body as arm tube U ball at angle theta, scaled by s, re-meshed isotropically to  ~cfg.ANCHOR_ELEM*s.
     Built at ANCHOR_DEG0 and rotated into place.Used for the LANDING (every surface vertex counts) and the start-position checks; the FEA itself uses the beam centre lines.
     """
-    path=anchor_path(ANCHOR_DEG0,dev); arm_rad, ball_rad = (float(dev["arm_r"]), float(dev["ball_r"])) if dev is not None else (ARM_D/2, BALL_D/2)
+    path=anchor_path(ANCHOR_DEG0,dev,s) if dev is not None else anchor_path(ANCHOR_DEG0); arm_rad,ball_rad=(float(dev["arm_r"])*s, float(dev["ball_r"])) if dev is not None else (ARM_D/2,BALL_D/2)
     ball=trimesh.creation.icosphere(subdivisions=3,radius=ball_rad); ball.apply_translation(path[-1])
     ms=pymeshlab.MeshSet()
 
@@ -105,7 +107,7 @@ def anchor_surface(theta_deg,s,dev=None):
     ms.generate_boolean_union(first_mesh=0, second_mesh=1)
     A=to_trimesh(ms)
     A.apply_transform(trimesh.transformations.rotation_matrix(np.radians(theta_deg-ANCHOR_DEG0),[0 , 0 , 1]))
-    A.apply_scale(s)
+    A.apply_scale(1.0 if dev is not None else s)                                 # replica: built at 44 and scaled (frozen stage 0)
     ms=pymeshlab.MeshSet(); ms.add_mesh(pymeshlab.Mesh(np.asarray(A.vertices,float),np.asarray(A.faces,np.int32)))
     edge=cfg.ANCHOR_ELEM*s
     ms.meshing_isotropic_explicit_remeshing(iterations=6, targetlen=pymeshlab.PureValue(edge) if hasattr(pymeshlab, "PureValue") else pymeshlab.AbsoluteValue(edge))
@@ -173,11 +175,11 @@ def main():
     sd=lambda P: np.array([dist.EvaluateFunction(p) for p in P])
     radial = lambda P: np.linalg.norm((P - c) - np.outer((P - c) @ n, n), axis=1)
     # COMPLIANT ANCHORS: beam centre lines (final = deployed, stress-free), ONE common inward start shift
-    arm_r, ball_r = (float(dev["arm_r"]) * s, float(dev["ball_r"]) * s) if dev is not None else (ARM_D / 2 * s, BALL_D / 2 * s)
+    arm_r, ball_r = (float(dev["arm_r"]) * s, float(dev["ball_r"])) if dev is not None else (ARM_D / 2 * s, BALL_D / 2 * s)
     ball = trimesh.creation.icosphere(subdivisions=2, radius=ball_r)
     C, B, ER, ET, shifts = [], [], [], [], []
     for ang in angles:
-        P = anchor_path(ang,dev) * s
+        P = anchor_path(ang,dev,s) if dev is not None else anchor_path(ang)*s
         arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
         ne = max(int(round(arc[-1] / (cfg.ANCHOR_ELEM * s))), 4); ss = np.linspace(0, arc[-1], ne + 1)
         Cd = np.stack([np.interp(ss, arc, P[:, i]) for i in range(3)], 1)       # resampled centre line, last node = ball centre

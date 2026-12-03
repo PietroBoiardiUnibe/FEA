@@ -123,6 +123,8 @@ START_CLEAR=0.5 #mm: the started (shifted) anchors sit at least this far inside 
 ANCHOR_ELEM=0.5 # mm: beam element length = anchor surface edge length
 CUFF_START_GAP=0.3 #mm the crimped cuff starts at least this far inside every anchor arm (anchor cuff contact shall be modelled)
 ANCHOR_E_EFF=319.8 # MPa, REPLICA / stage 0 only (assumed 0.5 x 1.0 mm strut, E 50 GPa, EI 521 N mm2). A device package with a MEASURED arm section (02e 9b: arm_t, arm_b) sets E_eff = E_A b t^3 / (3 pi r^4) in 03
+ANCHOR_BALL_D=4.0 #mm MEASURED on the scanned 48 mm EVOQUE in the lab (2026-12-03): fabric-wrapped tip pinched by sutures (~parallelepiped) -> sphere D 4 mm, SAME for every clinical size (not scaled); far side of the ball = measured tip
+ANCHOR_CONTACT_PAD=0.5 #mm added to each measured microCT scan arm dimension; fabric/suture contact envelope; scales isotropically with the valve size
 ANCHOR_NU=0.33 #Nitinol Poisson Ratio (far from incompressibility)
 NITI_DENSITY=6.45e-9 # t/mm3 (6.45 g/cm3)
 ANCHOR_ALPHA=50.0 # 1/s mass-proportional damping (NUMERICAL: zeta ~10 % at the ~40 Hz mass-scaled cantilever mode; dissipates 2e-4 of the external work)

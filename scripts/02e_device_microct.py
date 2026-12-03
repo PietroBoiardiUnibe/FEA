@@ -17,7 +17,7 @@ Method (every step is general; the search windows in DEV are device-specific and
               THICKNESS per frame: local through-thickness spread of the metal (p2-p98, / 0.96 for a uniform section), median
   8 paddles   straight members (02d tip sweeps): Y junction -> paddle end, stem width; the knobs (delivery-catheter interface) are ignored
   9 anchors   centre line from the root on the inner frame to the tip; the flattened tip is cut (SIMPLIFIED) and a RIGID BALL is put at the
-              end as in the replica (02b radii, far side of the ball = measured tip); beams / skins / balls are written by 02b + 03
+              end of MEASURED size (cfg.ANCHOR_BALL_D, same for all sizes; far side of the ball = measured tip); beams / skins / balls are written by 02b + 03
   9b arm section MEASURED: per anchor + station, metal within +-0.12 mm of the plane normal to the arm: t = extent in the bending (r-z) plane,
               b = circumferential width (robust p2-p98 / 0.96); medians -> anchors.npz arm_t / arm_b (package scale) -> EI = E b t^3 / 12
  10 package   ISOTROPIC scale size/size_scan; scan -> natural (atrium up) -> package (rot_deg 90, z_pkg = z0 - z_nat): z0 puts the room-skin
@@ -406,14 +406,14 @@ def main():
                     tip_len=sc * pad["len"], tip_W=sc * pad["W"], tip_r0=sc * base[0], tip_z0=float(zn(base[1])), rot_deg=rot, z_nat_to_pkg=z0, N=N,
                     tie_outer_ends=np.array(["top"]), hex_h=hex_h, junction_r=junction_r)
     # anchors in PACKAGE coordinates (reference anchor at natural 0 deg -> package rot deg), ball as the replica (02b radii x size/44)
-    sa = a.size / 44.0; ball_r = 4.8 / 2 * sa; arm_r = 2.4 / 2 * sa
+    ball_r=cfg.ANCHOR_BALL_D/2; arm_r=(sc*arm_b_s+sc*arm_t_s+2*cfg.ANCHOR_CONTACT_PAD)/4 # MEASURED ball (fixed for every size); arm contact tube = mean half-dimension of the PADDED measured section
     An_nat = np.c_[sc * An[:, 0] * np.cos(np.radians(An[:, 2])), sc * An[:, 0] * np.sin(np.radians(An[:, 2])), zn(An[:, 1])]
     path = fd.to_pkg(An_nat, rot, z0); tng = path[-1] - path[-4]; tng /= np.linalg.norm(tng)
     tip_full = fd.to_pkg(np.c_[sc * Ac[-1, 0] * np.cos(np.radians(Ac[-1, 2])), sc * Ac[-1, 0] * np.sin(np.radians(Ac[-1, 2])), zn(Ac[-1, 1])], rot, z0)[0]
     ball_c = tip_full - ball_r * tng                                    # far side of the ball = measured tip
     np.savez(out / "anchors.npz", path=path, ball_c=ball_c, ball_r=ball_r, arm_r=arm_r, angle0_deg=rot, angles_deg=np.array([(rot + step * k) % 360 for k in range(N)]),
-             n=N, source="microCT centre line (root on the inner frame -> tip), flattened tip cut, ARTIFICIAL ball (replica radius)",
-             arm_t=sc * arm_t_s, arm_b=sc * arm_b_s)                   # MEASURED arm section (package scale): EI = E b t^3 / 12 (03 / cfg.ANCHOR_E_EFF)
+             n=N, source="microCT centre line (root on the inner frame -> tip), flattened tip cut, MEASURED ball (cfg.ANCHOR_BALL_D, all sizes), arm contact = measured section + cfg.ANCHOR_CONTACT_PAD",
+             arm_t=sc * arm_t_s, arm_b=sc * arm_b_s, tip=tip_full, tip_dir=tng)   # tip + direction: 02b re-places the fixed-size ball at any device size
     # ---- skirt + room skin (SYNTHETIC, replica rule) on the CT outer profile
     s_lo, s_hi = 0.4, float(prof_o.s[-1]); nth = N * 2 * int(round(2 * np.pi * float(prof_o.r.max()) / a.hs / (2 * N)))
 
@@ -457,8 +457,8 @@ def main():
     meta = dict(name=a.out, source=f"microCT segmentation {Path(a.seg).name} (z {a.z[0]}-{a.z[1]} mm = lower stent, {a.size_scan:g} mm device)", size_mm=a.size,
                 size_scan_mm=a.size_scan, scale_isotropic=sc, symmetry_N=N, strut_T=dict(outer=T_out, inner=T_in), device_windows=DEV, mask_sigma_px=MASK_SIGMA,
                 measured=["frame strut pattern (fold of all visible units, majority vote)", "profiles", "strut widths", "thickness per frame", "paddle stems", "anchor centre lines", "anchor arm cross-section (t, b)"],
-                synthetic=["skirt = replica rule on the CT outer profile (PET, Bressloff)", "room skin = fabric + 1 mm", "anchor balls (replica radius, artificial)",
-                           "anchor arm contact radius (replica)"], simplified=["paddle knobs ignored (straight paddle stems)", f"anchor flattened tip ({tip_cut} mm) cut",
+                synthetic=["skirt = replica rule on the CT outer profile (PET, Bressloff)", "room skin = fabric + 1 mm",
+                           "anchor arm contact envelope = measured section + 0.5 mm per dimension (fabric)"], simplified=["paddle knobs ignored (straight paddle stems)", f"anchor flattened tip ({tip_cut} mm) cut",
                            "struts on two surfaces of revolution (scan mid-surface offset p5-p95 ~ +-0.2 mm)", "constant width per strut (median mid-span)"],
                 outer_tied_ends="atrial (Y junction) only: ventricular crowns FREE", z0_pkg=z0, widest_band_ref_z_pkg=zmid_ref, qc=qc)
     (out / "device.json").write_text(json.dumps(meta, indent=1, default=float))
