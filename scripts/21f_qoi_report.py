@@ -67,35 +67,35 @@ def series(run,tag,a):
     #contact mechanics
     if "cnormf" in Z.files:
         Fr,Fz,Fl,Fa=chk.wall_force(Z,o,ez); S.update(F_r=(t,Fr),F_sum=(t,Fa),F_lat=(t,Fl),F_ax=(t,Fz))
-        for s_,nm in (("WALL_INNER","CA_wall"),("DSKIN_S","CA_skin")):
-            if h(Z, f"hist_CAREA_{s_}"): S[nm] = h(Z, f"hist_CAREA_{s_}")
-        if "copen" in Z.files:
-            S["pen"]=(t,np.maximum(0,-Z["copen"].min(1)))
-        if "cpress" in Z.files:
-            P=1000* Z["cpress"][:,np.isin(Z["cpress_labels"],Z["wall_nodes"])]
-            S["cp_p99"] = (t, np.array([np.percentile(p[p > 0], 99) if (p > 0).any() else 0 for p in P])); S["cp_max"] = (t, P.max(1))
+    for s_,nm in (("WALL_INNER","CA_wall"),("DSKIN_S","CA_skin")):
+        if h(Z, f"hist_CAREA_{s_}"): S[nm] = h(Z, f"hist_CAREA_{s_}")
+    if "copen" in Z.files:
+        S["pen"]=(t,np.maximum(0,-Z["copen"].min(1)))
+    if "cpress" in Z.files:
+        P=1000* Z["cpress"][:,np.isin(Z["cpress_labels"],Z["wall_nodes"])]
+        S["cp_p99"] = (t, np.array([np.percentile(p[p > 0], 99) if (p > 0).any() else 0 for p in P])); S["cp_max"] = (t, P.max(1))
         
-        #wall
-        wr=np.searchsorted(lab,Z["wall_nodes"]); um=np.linalg.norm(Z["U"][:,wr],axis=2)
-        for q in (50,95,99,"max"): S[f"wU_{q}"]=pct(t,um,q)
-        if "elem_LE" in Z.files:
-            le=[100*chk.le_max(e) for e in Z["elem_LE"]]; vm=[1000*chk.mises(s.astype(float)) for s in Z["elem_S"]]
-            for q in (50,95,99): S[f"wLE_{q}"]=pct(Z["elem_times"],le,q)
-            for q in (50,99): S[f"wS_{q}"]=pct(Z["elem_times"],vm,q)
-        #nitinol frame
-        if "frame_LEmax" in Z.files:
-            dt_=Z["dev_times"]; L=100*Z["frame_LEmax"];M=Z["frame_Smises"]
-            for q in(50,99,"max"): S[f"fLE_{q}"], S[f"fS_{q}"] = pct(dt_, L, q), pct(dt_, M, q)
-            S["f_tr"]=(dt_,100*(L>100*chk.LE_START).mean(1)); S["f_6"] = (dt_, 100 * (L > 6).mean(1))
-        if "frame_nodes" in Z.files:
-            fr=np.searchsorted(lab,Z["frame_nodes"]);x0=Z["X0"][fr].astype(float); v=x0-o; z=v @ ez; r0=np.linalg.norm(v-np.outer(z,ez),axis=1)
-            b = np.floor(z).astype(int); best = max(set(b), key=lambda q: r0[b == q].mean() if (b == q).sum() > 50 else 0); band = fr[b == best]
-            rr = []
-            for k in range(len(t)):
-                v=Z["X0"][band].astype(float) + Z["U"][k][band] - o; rr.append(np.linalg.norm(v-np.outer(v@ez,ez),axis=1).mean())
-            S["frame_r"]=(t,np.array(rr))
-        if "plate_rp" in Z.files and len(Z["plate_rp"]) and h(Z, f"hist_n{int(Z['plate_rp'][0])}_RF1"):
-            F, R_ = 0, []
+    #wall
+    wr=np.searchsorted(lab,Z["wall_nodes"]); um=np.linalg.norm(Z["U"][:,wr],axis=2)
+    for q in (50,95,99,"max"): S[f"wU_{q}"]=pct(t,um,q)
+    if "elem_LE" in Z.files:
+        le=[100*chk.le_max(e) for e in Z["elem_LE"]]; vm=[1000*chk.mises(s.astype(float)) for s in Z["elem_S"]]
+        for q in (50,95,99): S[f"wLE_{q}"]=pct(Z["elem_times"],le,q)
+        for q in (50,99): S[f"wS_{q}"]=pct(Z["elem_times"],vm,q)
+    #nitinol frame
+    if "frame_LEmax" in Z.files:
+        dt_=Z["dev_times"]; L=100*Z["frame_LEmax"];M=Z["frame_Smises"]
+        for q in(50,99,"max"): S[f"fLE_{q}"], S[f"fS_{q}"] = pct(dt_, L, q), pct(dt_, M, q)
+        S["f_tr"]=(dt_,100*(L>100*chk.LE_START).mean(1)); S["f_6"] = (dt_, 100 * (L > 6).mean(1))
+    if "frame_nodes" in Z.files:
+        fr=np.searchsorted(lab,Z["frame_nodes"]);x0=Z["X0"][fr].astype(float); v=x0-o; z=v @ ez; r0=np.linalg.norm(v-np.outer(z,ez),axis=1)
+        b = np.floor(z).astype(int); best = max(set(b), key=lambda q: r0[b == q].mean() if (b == q).sum() > 50 else 0); band = fr[b == best]
+        rr = []
+        for k in range(len(t)):
+            v=Z["X0"][band].astype(float) + Z["U"][k][band] - o; rr.append(np.linalg.norm(v-np.outer(v@ez,ez),axis=1).mean())
+        S["frame_r"]=(t,np.array(rr))
+    if "plate_rp" in Z.files and len(Z["plate_rp"]) and h(Z, f"hist_n{int(Z['plate_rp'][0])}_RF1"):
+        F, R_ = 0, []
         for p in Z["plate_rp"]:
             p = int(p); F = F + np.linalg.norm([h(Z, f"hist_n{p}_RF{i}")[1] for i in (1, 2, 3)], axis=0)
             x = Z["X0"][np.searchsorted(lab, p)].astype(float) + np.stack([h(Z, f"hist_n{p}_U{i}")[1] for i in (1, 2, 3)], 1) - o
