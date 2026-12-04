@@ -44,7 +44,11 @@ QOIS = [("radial force on the wall (N)", "radial force on the wall, end of hold"
         ("wall log strain p99 (%)", "wall max principal log strain", 2, "LE_maxP_pct_p99", False),
         ("penetration, end (mm)", "max penetration, end of hold", 0, "penetration_mm", False),
         ("frame under-expansion (%)", "under-expansion of the frame", 0, None, False),
-        ("frame transformed share, crimp end (%)", "frame share transformed", 0, None, False)]
+        ("frame transformed share, crimp end (%)","frame share transformed",0,None,False),
+        ("seal gap, worst angle (mm)","seal line",0,None,False),
+        ("landing: min anchor clearance (mm)", "landing",0,None,False),
+        ("anchor bending strain max (%)","anchor bending strain",0,None,False)]
+
 RING = [("annulus perimeter stretch (%)", "perimeter_stretch_pct"), ("annulus area increase (%)", "area_increase_pct"), ("annulus eccentricity (%)", None)]   # 2nd = stage-0 U_num key (same definition)
 
 def num(v, i):
