@@ -216,6 +216,10 @@ def main():
     dev_pairs=["DPL_S, DOUTALL_S","DPL_S, DTIP_S", "DCOUT_S, DCOUT_S", "DCIN_S, DCIN_S", "DCOUT_S, DCIN_S"] + (["DSK_S, DCIN_S", "DSK_S, DSK_S"] if skirt_on else [])
     pairs1=dev_pairs+["SKIN_SURF,WALL_INNER","BALL_SURF,WALL_INNER"]
     pairs2=pairs1+["DSKIN_S,WALL_INNER"]+(["SKINARM_SURF,DSKIN_S"] if any("NAME=SKINARM_SURF" in l for l in L) else [])+["BALL_SURF,DSKIN_S"] # arm skin only if 03 wrote one
+    ABk = np.load(info["anchors"]); rb, ra, Le = float(ABk["ball_r"]), float(ABk["arm_r"]), float(ABk["elem"])     # rigid ball on the beam tip: its rotary inertia is NOT mass-scaled
+    Ib = 0.4 * cfg.NITI_DENSITY * 4.0 / 3.0 * np.pi * rb ** 5; EI = float(info["anchor_model"]["E_eff_MPa"]) * np.pi * ra ** 4 / 4
+    dt_ball = 2.0 * np.sqrt(Ib / (4.0 * EI / Le))                                    # rotational stability limit of the ball-on-beam tip mode
+    dtf = min(a.dt_frame * s, cfg.DT_BALL_SAFETY * dt_ball)                           # frame target (sets the increment) capped below that limit
     dtf = a.dt_frame * s
 
     def outs(Ts,k):
@@ -255,7 +259,7 @@ def main():
                              t_crimp=t_cr, dt_frame=dtf, dt_vv=dt_vv, alpha_frame=cfg.NITI_ALPHA / s, time_scale=s, ids=ids, niti=cfg.NITI_SE, pet=cfg.PET,
                              room_mm=cfg.NATIVE_LEAFLET_THICKNESS, device_full=dfull.name,outer_tied_ends=ends,mu_wall=a.mu_wall,skirt=skirt_on, n_hex=int(len(H)), n_frame_nodes=int(used.sum()), n_skin_drivers=int(len(drv)),
                              excluded_from_self_contact=int(excl.sum()), model_nodes_approx=n_nodes, pairs_step1=pairs1, pairs_step2=pairs2,
-                             delivery="DRP: U3, UR1-3 held, U1-U2 free (distributing coupling to the paddle ends)", source_inp=raw.name))
+                             delivery="DRP: U3, UR1-3 held, U1-U2 free (distributing coupling to the paddle ends)", source_inp=raw.name), dt_ball=dt_ball)
     (dep / f"{name}_info.json").write_text(json.dumps(info, indent=1))
     assert n_nodes < cfg.MAX_NODES, f"model has ~{n_nodes} nodes > licence cap {cfg.MAX_NODES}"
     print(f"{name}: force BC written ({a.device}/{a.mesh}: {len(H)} hex; lam {lam:.2f}, start clearance {'%.2f mm' % clear_min if clear_min is not None else 'not yet known (07f checks)'}; "

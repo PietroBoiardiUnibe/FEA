@@ -163,6 +163,7 @@ MS_FREQUENCY=1000  # increments between mass-scaling updates (Boxwell's semi-aut
 SKIN_NODE_MASS=1.0e-9 # t (1 mg) per room-skin node: the skin follows the struts by *EQUATION
 SELF_CONTACT_EXCL=1.2 #mm frame elements this close to tied seams / junction circles are excluded from self contact (overlap by construction)
 FRAME_AE_GATE_PCT = (10.0, 15.0)  # frame ALLAE/IE at crimp end: <= 10 PASS, 10-15 FLAG, > 15 FAIL; plus: no AE growth in release + hold
+DT_BALL_SAFETY=0.7 # step <=0.7 x rotational limit of the rigid anchor tips since rigid body inertia are excluded from mass scaling
 
 FORCEBC_IDS=dict(F=7_000_000, S=8_000_000, K=8_200_000, C=8_300_000,M=8_400_000,RP=8_600_001)# node/element label offsets of the device
                            # (frame up to 1 M nodes: 3 layers = 125.5k; the 03 V&V model ends at ~6.01 M; 03c asserts no overlap)
