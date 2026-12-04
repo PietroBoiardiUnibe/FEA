@@ -220,7 +220,7 @@ def main():
     Ib = 0.4 * cfg.NITI_DENSITY * 4.0 / 3.0 * np.pi * rb ** 5; EI = float(info["anchor_model"]["E_eff_MPa"]) * np.pi * ra ** 4 / 4
     dt_ball = 2.0 * np.sqrt(Ib / (4.0 * EI / Le))                                    # rotational stability limit of the ball-on-beam tip mode
     dtf = min(a.dt_frame * s, cfg.DT_BALL_SAFETY * dt_ball)                           # frame target (sets the increment) capped below that limit
-    dtf = a.dt_frame * s
+    
 
     def outs(Ts,k):
         o=[f"*OUTPUT,FIELD,NUMBER INTERVAL={20 if k==2 else 10}","*NODE OUTPUT","U,UR,RF","*CONTACT OUTPUT,GENERAL CONTACT","CSTRESS,CDISP,CFORCE",
