@@ -37,7 +37,7 @@ INK, MUTED, GRID, BAND = "#0b0b0b", "#898781", "#e1e0d9", "#ecebe5"
 COL = ["#2a78d6", "#eb6834", "#1baf7a"]
 
 def uncertainty(v,N):
-    """v,N ordered as given; returns (u in QoI units, method text, gci dict) with the finest=largest N"""
+    """v,N ordered as given; returns (U in QoI units, method text, gci dict) with the finest=largest N"""
     o=np.argsort(N)[::-1]; f,n=[v[i] for i in o], [N[i] for i in o] # fine, medium and coarse by DoF counts
     g=s10.gci3(f,n,Fs=FS);spread=FS*max(abs(f[1]-f[0]), abs(f[2]-f[0]))
     if g["type"]=="converging" and g["r_ok"]:
@@ -54,8 +54,8 @@ def main():
     Q=[air.study(dev,m) for m in a.meshes]; E=[m19.energy_forces(dev,m) for m in a.meshes]
     dof=np.array([3*q["nodes"] for q in Q], float); ich=a.meshes.index(a.chosen); ifn=int(np.argmax(dof))
     lab=[f"{q['across_W']:.2f} across W, {q['NL']} layers" for q in Q]
-    qois=[("RRF, rate-free 0.90-0.75 D0","N",[e["crimp"]["0.90-0.75"]["rate-free"] for e in E],"bending"),
-          ("COF, rate-free 0.85-0.95 D0","N",[e["release"]["0.85-0.95"]["rate-free"] for e in E],"bending"),
+    qois = [("RRF, rate-free 0.90-0.75 D0", "N", [e["crimp"]["0.90-0.75"]["rate_free"] for e in E], "bending"),
+            ("COF, rate-free 0.85-0.95 D0", "N", [e["release"]["0.85-0.95"]["rate_free"] for e in E], "bending"),
           ("frame LE p99, crimp end", "%", [100 * q["LE_p99_crimp"] for q in Q], "bending"),
             ("transformed share, crimp end", "%", [100 * q["transformed"] for q in Q], "bending"),
             ("frame Mises p99, crimp end", "MPa", [q["Smises_p99_crimp"] for q in Q], "bending"),
@@ -89,7 +89,7 @@ def main():
         rows.append(dict(qoi=t, unit=u, kind=kind, values=dict(zip(a.meshes, map(float, v))), chosen_vs_finest_pct=100 * dch, U=float(U), U_pct=100 * U / abs(fin),
                          method=how, r21=g["r21"], r32=g["r32"], R=g.get("R"), type=g["type"]))
 
-            hand = [plt.Line2D([], [], marker="o", ls="none", color=COL[i % 3], mec=INK if i == ich else "none", ms=9,
+    hand = [plt.Line2D([], [], marker="o", ls="none", color=COL[i % 3], mec=INK if i == ich else "none", ms=9,
                        label=f"{m.replace('frame_hex_', '')}{' (chosen)' if i == ich else ''}: {lab[i]}, {dof[i] / 1e3:.0f}k DoF") for i, m in enumerate(a.meshes)]
     fig.legend(handles=hand, loc="lower left", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.01, -0.01))
     r = rows[0]
