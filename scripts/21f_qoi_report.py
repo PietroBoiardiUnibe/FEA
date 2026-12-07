@@ -108,7 +108,9 @@ def series(run,tag,a):
     if A is not None:
         eb=chk.anchor_bending(Z,A); S["anc_max"]=(t,eb.max(1)); S["anc_sig"]=(t,A[3][1]*eb.max(1)/100)
         for j in range(eb.shape[1]): S[f"anc_{j}"] = (t, eb[:, j])
-    return dict(tag=tag, name=name, S=S, rows=C["rows"], W={k: tuple(v) for k, v in C["windows"].items()}, info=info)
+    s_t = float(info["time"].get("time_scale", 1.0))                       # law time stretch: compare runs on t / s (same phase positions)
+    S = {k: (np.asarray(v[0]) / s_t, v[1]) for k, v in S.items()}
+    return dict(tag=tag, name=name, S=S, rows=C["rows"], W={k: (v[0] / s_t, v[1] / s_t) for k, v in C["windows"].items()}, info=info)
 
 PAGES = [
     ("Energy balance + quasi-static explicit", [
@@ -170,7 +172,7 @@ def panel(ax,spec,runs,labels):
     for y, txt in refs:
         ax.axhline(y, color=INK2, lw=0.8, ls=(0, (4, 3))); ax.text(ax.get_xlim()[0], y, " " + txt, fontsize=6.5, color=INK2, va="bottom")
     if keys[0][0] != "@crimp":
-        ax.set_xlabel("total time (s)")
+        ax.set_xlabel("normalised time t / s (s;  s = time scale of the wall law)")
     ax.set_ylabel(yl, fontsize=8); ax.set_title(textwrap.fill(ttl, 95), loc="left", fontsize=9, color=INK, pad=12); ax.grid(color=GRID, lw=0.5); ax.tick_params(labelsize=7)
     if any_:
         ax.legend(frameon=False, fontsize=6.3, ncol=2 if cmp_ else 1, loc="best")
