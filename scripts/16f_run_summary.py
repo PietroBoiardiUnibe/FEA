@@ -177,7 +177,7 @@ def main():
     if "cnormf" in Z.files:
         Fr,Fz,Fl,Fa=chk.wall_force(Z,o,ez)
         ax.plot(t, Fr, "-o", ms=2.5, color=BLUE, lw=1.5, label="radial force on the wall (N)"); ax.plot(t, Fl, color=MUTED, lw=1, label="net lateral force (N)")
-        ax.axvspan(t[-1] - chk.WINDOW_SETTLE, t[-1], fc="none", ec=INK2, hatch="///", lw=0, alpha=0.35)
+        ax.axvspan(t[-1] - chk.WINDOW_SETTLE*float(info["time"].get("time_scale",1.0)), t[-1], fc="none", ec=INK2, hatch="///", lw=0, alpha=0.35)
     ax.set(xlabel="total time (s)", ylabel="force (N)")
     ax2 = ax.twinx(); pen = np.maximum(0, -Z["copen"].min(1)) if "copen" in Z.files else np.zeros_like(t)
     ax2.plot(t, pen, color=RED, lw=1.8, label="max penetration (mm)"); ax2.axhline(0.3, color=RED, lw=0.9, ls="--"); ax2.text(t[-1], 0.31, "gate 0.3 mm ", color=RED, fontsize=7.5, va="bottom", ha="right")

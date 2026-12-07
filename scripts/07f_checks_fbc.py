@@ -343,6 +343,8 @@ def main():
     dname=info.get("forcebc",{}).get("device_full") or Path(info["device"]).parent.name
     T = np.array(json.loads((run / dname / "device_full.json").read_text())["device_to_world"]); o, ez = T[:3, 3], T[:3, :3] @ np.array([0.0, 0.0, 1.0])
     W = windows(info); print(f"{name}: windows {W}")
+    global WINDOW_SETTLE
+    WINDOW_SETTLE=0.025*float(info["time"].get("time_scale",1.0)) #settling window stretches with the law's time scale
     energy_checks(Z, W); force_checks(Z,info,o,ez); wall_checks(Z,info); device_checks(Z,info,o,ez); geometry_checks(Z,info,run,a,W); counts(Z,info,dep,name)
     post = dep / "post"; post.mkdir(exist_ok=True)
     (post / f"{name}_checks.json").write_text(json.dumps(dict(name=name, device_full=dname, windows=W, rows=rows, geometry=geo), indent=1,
