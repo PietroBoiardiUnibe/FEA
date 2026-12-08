@@ -1,5 +1,5 @@
 """
-02e_device_microct.py -- DEVICE PACKAGE from a microCT SEGMENTATION of a real self-expanding frame (EVOQUE 48 mm scan -> 44 mm package).
+02e_device_microct.py -- DEVICE PACKAGE from a microCT SEGMENTATION of a real self-expanding frame (EVOQUE 48 mm scan -> package of any IFU size 44/48/52/56).
 Same interface as 02c (pattern.npz + skirt.npz + device.json) -> 02d meshes it unchanged; adds anchors.npz (02b reads it).
 Method (every step is general; the search windows in DEV are device-specific and stated):
   1 points    stream the gzip NRRD slice by slice (low RAM) -> foreground voxel centres (mm) of the chosen component (z window)
@@ -20,12 +20,16 @@ Method (every step is general; the search windows in DEV are device-specific and
               end of MEASURED size (cfg.ANCHOR_BALL_D, same for all sizes; far side of the ball = measured tip); beams / skins / balls are written by 02b + 03
   9b arm section MEASURED: per anchor + station, metal within +-0.12 mm of the plane normal to the arm: t = extent in the bending (r-z) plane,
               b = circumferential width (robust p2-p98 / 0.96); medians -> anchors.npz arm_t / arm_b (package scale) -> EI = E b t^3 / 12
- 10 package   ISOTROPIC scale size/size_scan; scan -> natural (atrium up) -> package (rot_deg 90, z_pkg = z0 - z_nat): z0 puts the room-skin
-              widest band at the replica (STL) widest-band height, so package coordinates are comparable between devices
+ 10 size rule MEASURED on the 48 + 56 microCT (same scan, 2026-12-08): inner frame (lumen), paddles, strut sections (T, W), anchor arm
+              section and HEIGHT are the same in every size (Edwards: 33 mm height, 28 mm valve for 44-56); only the outer frame + anchors
+              move radially by delta = (size - size_scan)/2, ramped in over the first SIZE_RAMP mm of gap from the inner frame (fit on the
+              visible 56 outer profile: RMS 0.72 mm vs 1.54 for a scaled gap). Balls keep their measured size.
+              scan -> natural (atrium up) -> package (rot_deg 90, z_pkg = z0 - z_nat): z0 puts the room-skin widest band at the replica
+              (STL) widest-band height, so package coordinates are comparable between devices
  11 skirt     SYNTHETIC (replica rule, Bressloff's paper PET): fabric mid-surface on the inner face of the outer struts + 1 mm room skin
 QC (device.json + PNG/VTP): axis symmetry error, units visible per pixel, unit-to-unit agreement, metal points within 0.15 mm of the
 reconstructed struts (and reverse), width / thickness distributions, volume reconstructed vs scanned, node estimate for 02d.
-Usage: python 02e_device_microct.py --seg <Segmentation.seg.nrrd> [--z 0 36.5] [--out evoque_44_ct] [--size_scan 48] [--size 44]
+Usage: python 02e_device_microct.py --seg <Segmentation.seg.nrrd> [--z 0 36.5] [--out evoque_44_ct_lc] [--size_scan 48] [--size 44]
 """
 import argparse
 import importlib.util
@@ -55,7 +59,18 @@ SPLINE_S = 0.003          # smoothing of the profiles (mm^2 per point)
 MASK_SIGMA = 1.5          # px: Gaussian smoothing of the majority fraction before thresholding (the smoothed mask)
 HEX_ACROSS = 0.70 / 0.26  # elements across a strut width in the replica mesh that passed the air tests -> suggested 02d size h = W / HEX_ACROSS
 JUNC_RATIO = 0.55 / 0.70  # junction disk radius / strut width in the replica mesh
+SIZE_RAMP=4.0  # mm: size rule ramp (fit on the 56 outer profile); an INWARD move must stay < SIZE_RAMP so the outer frame never crosses the inner one
 
+def size_map(r,z,Ci,delta,ramp=SIZE_RAMP):
+    """MEASURED EVOQUE size rule (scan frame): radial move delta * clip(gap / ramp, 0, 1), gap = r - r_inner(z); z unchanged.
+    gap 0 (inner frame, Y junction, anchor roots) -> no move; outer flare and anchor arms -> full delta."""
+    r=np.asarray(r,float); g=r-np.interp(z, Ci[:, 1], Ci[:, 0])
+    return r + delta*np.clip(g/ramp,0.0,1.0)
+
+def remap_arc(s, sC, sC_new):
+    """arc length on the old profile -> arc length on the mapped profile (same vertices); slope 1 beyond the ends"""
+    s = np.asarray(s, float)
+    return np.interp(s, sC, sC_new) + np.minimum(s, 0.0) + np.maximum(s - sC[-1], 0.0)
 
 # ---------------------------------------------------------------- 1 points
 def read_points(path, z_lo, z_hi):
@@ -316,9 +331,10 @@ def load_module(name):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seg", default=str(cfg.FEA / "inputs" / "Segmentation.seg.nrrd")); ap.add_argument("--z", type=float, nargs=2, default=(0.0, 36.5))
-    ap.add_argument("--out", default="evoque_44_ct"); ap.add_argument("--size_scan", type=float, default=48.0); ap.add_argument("--size", type=float, default=44.0)
+    ap.add_argument("--out", default="evoque_44_ct_lc"); ap.add_argument("--size_scan", type=float, default=48.0); ap.add_argument("--size", type=float, default=44.0)
     ap.add_argument("--hs", type=float, default=cfg.SKIRT_H)
-    a = ap.parse_args(); out = cfg.DEVICES / a.out; out.mkdir(parents=True, exist_ok=True); N = DEV["N"]; step = 360.0 / N; sc = a.size / a.size_scan
+    a = ap.parse_args(); out = cfg.DEVICES / a.out; out.mkdir(parents=True, exist_ok=True); N = DEV["N"]; step = 360.0 / N;  delta=(a.size-a.size_scan)/2.0
+    assert delta > -SIZE_RAMP, f"size {a.size}: inward move {delta:g} mm would let the outer frame cross the inner one (must be > -{SIZE_RAMP} mm)"
     P, sp, fov = read_points(a.seg, *a.z); print(f"1 points: {len(P)} metal voxels ({len(P) * np.prod(sp):.1f} mm3), z {P[:, 2].min():.2f}-{P[:, 2].max():.2f} mm")
     c, d, ax_qc = fit_axis(P, fov, N)
     print(f"2 axis: centre ({c[0]:.3f}, {c[1]:.3f}), tilt {ax_qc['tilt_deg']:.3f} deg; {N}-fold self-similarity mean {ax_qc['sym_mean_mm']:.3f} / median "
@@ -380,14 +396,21 @@ def main():
     arm_t_s, arm_b_s, arm_qc = anchor_section(r[ma], z[ma], ta, (th_rel[ma] // step).astype(int), Ac, L, N)   # 9b measured arm section (bending stiffness)
     print(f"9b anchor arm section: t {arm_t_s:.3f} mm (bending plane) x b {arm_b_s:.3f} mm (width), scan scale; {arm_qc['anchors_measured']} anchors, "
           f"{arm_qc['sections']} sections, t p10-p90 {arm_qc['t_p10_p90'][0]:.3f}-{arm_qc['t_p10_p90'][1]:.3f} mm")
-    # ---- natural + package frames, isotropic scale, z0 by the room-skin widest band (replica STL reference)
-    zn = lambda zz: -sc * np.asarray(zz)                                # natural: atrium up (paddles at the top)
-    prof_o, prof_i = fd.Profile(sc * Co[:, 0], zn(Co[:, 1])), fd.Profile(sc * Ci[:, 0], zn(Ci[:, 1]))
-    T_out, T_in = sc * surf["outer"]["T"], sc * surf["inner"]["T"]; t_pet = cfg.PET["t"]; face = -(T_out / 2 + 0.02)
+    # ---- 10 size rule (MEASURED): inner frame, paddles, sections, height fixed; outer frame + anchors moved radially by delta
+    Co_s = np.c_[size_map(Co[:, 0], Co[:, 1], Ci, delta), Co[:, 1]]
+    sC_o = surf["outer"]["sC"]; sC_s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(Co_s, axis=0), axis=1))])
+    g0 = An[0, 0] - np.interp(An[0, 1], Ci[:, 1], Ci[:, 0])            # anchor ROOT gap: the root is fixed to the (size-independent) inner frame
+    An_r, tip_r = size_map(An[:, 0] - g0, An[:, 1], Ci, delta) + g0, float(size_map(Ac[-1, 0] - g0, Ac[-1, 1], Ci, delta) + g0)   # ramp from the root
+    print(f"10 size rule: {a.size_scan:g} -> {a.size:g} mm: outer frame + anchors {delta:+.2f} mm (ramp {SIZE_RAMP} mm from the inner frame); outer r max "
+          f"{Co[:, 0].max():.2f} -> {Co_s[:, 0].max():.2f}, anchor root r {An[0, 0]:.2f} -> {An_r[0]:.2f}, tip r {Ac[-1, 0]:.2f} -> {tip_r:.2f}; inner frame, sections, height unchanged")
+    # ---- natural + package frames (NO scaling), z0 by the room-skin widest band (replica STL reference)
+    zn = lambda zz: -np.asarray(zz)                                     # natural: atrium up (paddles at the top)
+    prof_o, prof_i = fd.Profile(Co_s[:, 0], zn(Co_s[:, 1])), fd.Profile(Ci[:, 0], zn(Ci[:, 1]))
+    T_out, T_in = surf["outer"]["T"], surf["inner"]["T"]; t_pet = cfg.PET["t"]; face = -(T_out / 2 + 0.02)
     skin_r = prof_o.r + (face + cfg.NATIVE_LEAFLET_THICKNESS) * prof_o.n[:, 0]; skin_z = prof_o.z + (face + cfg.NATIVE_LEAFLET_THICKNESS) * prof_o.n[:, 1]
     band = skin_z[skin_r >= skin_r.max() - 0.1]; zmid_nat = 0.5 * (band.min() + band.max())
     try:
-        d02 = load_module("02_device"); _, zmid_ref, _ = d02.expander_profile(d02.measure(cfg.EVOQUE), 44, cfg.NATIVE_LEAFLET_THICKNESS); zmid_ref = float(zmid_ref) * a.size / 44
+        d02 = load_module("02_device"); _, zmid_ref, _ = d02.expander_profile(d02.measure(cfg.EVOQUE), 44, cfg.NATIVE_LEAFLET_THICKNESS); zmid_ref = float(zmid_ref)   # heights are not scaled with the size
     except Exception as e:                                               # no replica package: keep the band at z_pkg = 0
         print("   (replica STL band not available:", e, ") -> widest band at z_pkg 0"); zmid_ref = 0.0
     z0 = zmid_ref + zmid_nat                                             # z_pkg = z0 - z_nat
@@ -397,23 +420,23 @@ def main():
         S_ = surf[nm]
         for (t_, s_), w in zip(S_["struts"], S_["W"]):
             for k in range(N):
-                struts.append((sid, th_nat(t_ + step * k), sc * s_, sc * float(w)))
+                struts.append((sid, th_nat(t_ + step * k), remap_arc(s_, sC_o, sC_s) if sid == 0 else s_, float(w)))
     tip_ang = np.array([step / 2 + step * k for k in range(N)])
-    W_all = np.concatenate([sc * surf[nm]["W"] for nm in ("outer", "inner")])
+    W_all = np.concatenate([surf[nm]["W"] for nm in ("outer", "inner")])
     hex_h = float(np.clip(round(np.nanmedian(W_all) / HEX_ACROSS, 3), 0.12, 0.35))     # same elements across the strut as the replica mesh (0.70 / 0.26)
     junction_r = float(round(JUNC_RATIO * np.nanmedian(W_all), 3))
     fd.save_pattern(out / "pattern.npz", prof_o, prof_i, struts, T=T_in, T_surf=np.array([T_out, T_in]), tip_ang=tip_ang, tip_lean_deg=pad["lean_deg"],
-                    tip_len=sc * pad["len"], tip_W=sc * pad["W"], tip_r0=sc * base[0], tip_z0=float(zn(base[1])), rot_deg=rot, z_nat_to_pkg=z0, N=N,
+                    tip_len=pad["len"], tip_W=pad["W"], tip_r0=base[0], tip_z0=float(zn(base[1])), rot_deg=rot, z_nat_to_pkg=z0, N=N,
                     tie_outer_ends=np.array(["top"]), hex_h=hex_h, junction_r=junction_r)
-    # anchors in PACKAGE coordinates (reference anchor at natural 0 deg -> package rot deg), ball as the replica (02b radii x size/44)
-    ball_r=cfg.ANCHOR_BALL_D/2; arm_r=(sc*arm_b_s+sc*arm_t_s+2*cfg.ANCHOR_CONTACT_PAD)/4 # MEASURED ball (fixed for every size); arm contact tube = mean half-dimension of the PADDED measured section
-    An_nat = np.c_[sc * An[:, 0] * np.cos(np.radians(An[:, 2])), sc * An[:, 0] * np.sin(np.radians(An[:, 2])), zn(An[:, 1])]
+    # anchors in PACKAGE coordinates (reference anchor at natural 0 deg -> package rot deg); MEASURED ball, same for every size
+    ball_r=cfg.ANCHOR_BALL_D/2; arm_r=(arm_b_s+arm_t_s+2*cfg.ANCHOR_CONTACT_PAD)/4 # MEASURED ball (fixed for every size); arm contact tube = mean half-dimension of the PADDED measured section
+    An_nat = np.c_[An_r * np.cos(np.radians(An[:, 2])), An_r * np.sin(np.radians(An[:, 2])), zn(An[:, 1])]
     path = fd.to_pkg(An_nat, rot, z0); tng = path[-1] - path[-4]; tng /= np.linalg.norm(tng)
-    tip_full = fd.to_pkg(np.c_[sc * Ac[-1, 0] * np.cos(np.radians(Ac[-1, 2])), sc * Ac[-1, 0] * np.sin(np.radians(Ac[-1, 2])), zn(Ac[-1, 1])], rot, z0)[0]
+    tip_full = fd.to_pkg(np.array([[tip_r * np.cos(np.radians(Ac[-1, 2])), tip_r * np.sin(np.radians(Ac[-1, 2])), float(zn(Ac[-1, 1]))]]), rot, z0)[0]
     ball_c = tip_full - ball_r * tng                                    # far side of the ball = measured tip
     np.savez(out / "anchors.npz", path=path, ball_c=ball_c, ball_r=ball_r, arm_r=arm_r, angle0_deg=rot, angles_deg=np.array([(rot + step * k) % 360 for k in range(N)]),
              n=N, source="microCT centre line (root on the inner frame -> tip), flattened tip cut, MEASURED ball (cfg.ANCHOR_BALL_D, all sizes), arm contact = measured section + cfg.ANCHOR_CONTACT_PAD",
-             arm_t=sc * arm_t_s, arm_b=sc * arm_b_s, tip=tip_full, tip_dir=tng)   # tip + direction: 02b re-places the fixed-size ball at any device size
+             arm_t=arm_t_s, arm_b= arm_b_s, tip=tip_full, tip_dir=tng)   # tip + direction: 02b re-places the fixed-size ball at any device size
     # ---- skirt + room skin (SYNTHETIC, replica rule) on the CT outer profile
     s_lo, s_hi = 0.4, float(prof_o.s[-1]); nth = N * 2 * int(round(2 * np.pi * float(prof_o.r.max()) / a.hs / (2 * N)))
 
@@ -426,7 +449,7 @@ def main():
     Xs, Qs = grid(prof_o, face - t_pet / 2); Xk, Qk = grid(prof_o, face + cfg.NATIVE_LEAFLET_THICKNESS, every=2)
     np.savez(out / "skirt.npz", Xs=Xs, Qs=Qs, Xk=Xk, Qk=Qk, hs=a.hs, t=t_pet)
     # ---- QC: reconstruction vs scan (scan scale, folded), sizes, volume, node estimate
-    qc = dict(axis=ax_qc, phase_deg=ph, scale=sc, profiles=dict(inner_r=[float(Ci[:, 0].min()), float(Ci[:, 0].max())], outer_r_max=float(Co[:, 0].max()),
+    qc = dict(axis=ax_qc, phase_deg=ph, size_rule=dict(size_scan=a.size_scan,size=a.size,delta_mm=delta,ramp_mm=SIZE_RAMP), profiles=dict(inner_r=[float(Ci[:, 0].min()), float(Ci[:, 0].max())], outer_r_max=float(Co[:, 0].max()),
               outer_face_d_scan_mm=float(2 * (Co[:, 0].max() + surf["outer"]["T"] / 2))))
     for nm in ("outer", "inner"):
         S_ = surf[nm]; pk = 0 if nm == "outer" else 1; s, n, sC = shell_coords(r, z, S_["C"]); mk = (part == pk) & (np.abs(n) < DEV["shell"])
@@ -444,18 +467,23 @@ def main():
                       strut_length_per_unit_scan_mm=L_, volume_reconstructed_scan_mm3=vol)
         print(f"QC {nm}: {qc[nm]['metal_within_0p15mm_of_struts_pct']:.1f} % of metal within 0.15 mm of a reconstructed strut, "
               f"{qc[nm]['centreline_with_metal_within_0p15_pct']:.1f} % of centre-line points on metal; strut length {L_:.1f} mm per unit")
-    hexes = 1.2 * sum(sc * qc[nm]["strut_length_per_unit_scan_mm"] * N * sc * qc[nm]["width_scan_mm"]["p50"] for nm in ("outer", "inner")) / hex_h ** 2
+    hexes = 1.2 * sum( qc[nm]["strut_length_per_unit_scan_mm"] * N * qc[nm]["width_scan_mm"]["p50"] for nm in ("outer", "inner")) / hex_h ** 2
     qc["node_estimate_02d"] = dict(hex_h=hex_h, junction_r=junction_r, quads=int(hexes), nodes_NL3=int(hexes * 4), nodes_NL2=int(hexes * 3))
     qc["skirt"] = dict(elements=int(len(Qs)), skin_nodes=int(len(Xk)), skin_r_max_mm=float(np.hypot(Xk[:, 0], Xk[:, 1]).max()))
-    qc["sizes_44"] = dict(T_out=T_out, T_in=T_in, W_out_p50=sc * qc["outer"]["width_scan_mm"]["p50"], W_in_p50=sc * qc["inner"]["width_scan_mm"]["p50"],
-                          outer_face_d_mm=sc * qc["profiles"]["outer_face_d_scan_mm"], paddle=dict(len=sc * pad["len"], W=sc * pad["W"], lean_deg=pad["lean_deg"]),
-                          anchor_arm_len=sc * float(L[k_end]), ball_r=ball_r, arm_r=arm_r, anchor_arm_t=sc * arm_t_s, anchor_arm_b=sc * arm_b_s)
+    zc_ = (Ci[:, 1] > Ci[0, 1] + 5) & (Ci[:, 1] < Ci[-1, 1] - 5)        # cylindrical part of the inner frame (away from the Y and the crowns)
+    qc["sizes_pkg"] = dict(T_out=T_out, T_in=T_in, W_out_p50=qc["outer"]["width_scan_mm"]["p50"], W_in_p50=qc["inner"]["width_scan_mm"]["p50"],
+                           outer_face_d_mm=2 * (float(Co_s[:, 0].max()) + T_out / 2), paddle=dict(len=pad["len"], W=pad["W"], lean_deg=pad["lean_deg"]),
+                           anchor_arm_len=float(np.sum(np.linalg.norm(np.diff(An_nat, axis=0), axis=1))), ball_r=ball_r, arm_r=arm_r, anchor_arm_t=arm_t_s,
+                           anchor_arm_b=arm_b_s, inner_lumen_d_mm=[2 * (float(Ci[zc_, 0].min()) - T_in / 2), 2 * (float(Ci[zc_, 0].max()) - T_in / 2)],
+                           height_mm=float(z.max() - z.min()))
+    qc["spec_check"] = dict(outer_face_d_vs_size_mm=qc["sizes_pkg"]["outer_face_d_mm"] - a.size, height_vs_33_mm=qc["sizes_pkg"]["height_mm"] - 33.0,
+                            note="Edwards technical sheet: height 33 mm and 28 mm valve (leaflet) diameter for every size; metal inner face = lumen + skirt/sewing")
     qc["anchor_section_scan_mm"] = dict(t=arm_t_s, b=arm_b_s, **arm_qc)
     ok = (ax_qc["sym_median_mm"] < 0.08 and min(qc[k]["metal_within_0p15mm_of_struts_pct"] for k in ("outer", "inner")) > 90
           and min(qc[k]["units"]["unit_agreement_mean"] for k in ("outer", "inner")) > 0.75 and qc["node_estimate_02d"]["nodes_NL3"] < 140000)
     qc["verdict"] = "PASS" if ok else "CHECK"
     meta = dict(name=a.out, source=f"microCT segmentation {Path(a.seg).name} (z {a.z[0]}-{a.z[1]} mm = lower stent, {a.size_scan:g} mm device)", size_mm=a.size,
-                size_scan_mm=a.size_scan, scale_isotropic=sc, symmetry_N=N, strut_T=dict(outer=T_out, inner=T_in), device_windows=DEV, mask_sigma_px=MASK_SIGMA,
+                size_scan_mm=a.size_scan, size_rule="measured: inner frame/paddles/sections/height fixed, outer frame + anchors radial delta (ramp)", symmetry_N=N, strut_T=dict(outer=T_out, inner=T_in), device_windows=DEV, mask_sigma_px=MASK_SIGMA,
                 measured=["frame strut pattern (fold of all visible units, majority vote)", "profiles", "strut widths", "thickness per frame", "paddle stems", "anchor centre lines", "anchor arm cross-section (t, b)"],
                 synthetic=["skirt = replica rule on the CT outer profile (PET, Bressloff)", "room skin = fabric + 1 mm",
                            "anchor arm contact envelope = measured section + 0.5 mm per dimension (fabric)"], simplified=["paddle knobs ignored (straight paddle stems)", f"anchor flattened tip ({tip_cut} mm) cut",
@@ -480,7 +508,8 @@ def main():
     axs[2].scatter(r[sel], z[sel], s=0.05, c=part[sel], cmap="tab10"); axs[2].plot(Ci[:, 0], Ci[:, 1], "r-"); axs[2].plot(Co[:, 0], Co[:, 1], "b-"); axs[2].plot(An[:, 0], An[:, 1], "g-", lw=2)
     axs[2].set_title("r-z: profiles (inner red, outer blue), anchor centre line (green)"); axs[2].set_xlabel("r (mm, scan)"); axs[2].set_ylabel("z (mm, scan)")
     plt.tight_layout(); plt.savefig(out / "device_qc.png", dpi=70)
-    print(f"10-11 package {a.out}: scale {sc:.4f}, T outer/inner {T_out:.3f}/{T_in:.3f} mm, outer face D {qc['sizes_44']['outer_face_d_mm']:.2f} mm, z0 {z0:.3f}; "
+    print(f"10-11 package {a.out}: delta {delta:+.2f} mm, T outer/inner {T_out:.3f}/{T_in:.3f} mm, outer face D {qc['sizes_pkg']['outer_face_d_mm']:.2f} mm, inner lumen D "
+          f"{qc['sizes_pkg']['inner_lumen_d_mm'][0]:.2f}-{qc['sizes_pkg']['inner_lumen_d_mm'][1]:.2f} mm, height {qc['sizes_pkg']['height_mm']:.2f} mm, z0 {z0:.3f}; "
           f"{len(struts)} struts; skirt {len(Qs)} S4R, skin {len(Xk)} nodes (r max {qc['skirt']['skin_r_max_mm']:.2f}); 02d estimate ~{qc['node_estimate_02d']['nodes_NL3']} nodes (NL3) "
           f"-> {qc['verdict']}  ({out})")
 

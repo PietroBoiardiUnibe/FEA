@@ -108,8 +108,7 @@ SMALL_ANNULUS_POLICY="exclude" # RULE : below the 44 mm range -> clinically inel
 NATIVE_LEAFLET_THICKNESS=1.0   # mm; STANDARDISED for IB compatibility (literature 0.3-0.7 mm modern, 0.8-1.1 mm older): a modelling choice, sensitivity later
 NATIVE_LEAFLET_LENGTH_REF = 17.4   # mm; mean cadaveric height: anterior 20.3, posterior 15.0, septal 17.0
 ANNULUS_D_REF=40.0    # mm; normal 3D-echo annulus diameter (4.0 +- 0.7 cm): leaflet length scales with d_perim / this
-DEVICE_SCALE_RULE = "s = D / 44: the measured STL package is the 44 model, larger sizes scale it linearly"
-
+DEVICE_SCALE_RULE = "CT package per IFU size (02e measured rule: inner frame, sections, height fixed; outer frame + anchors radial (size-48)/2); replica: s = D/44"
 # acceptance of a deployment (RULE)
 MAX_KE_IE_PCT=5.0 # wall kinetic / internal energy at the end (must be Quasi-Static simulation)
 MAX_ALLAE_PCT=5.0 #artificial energy / internal energy

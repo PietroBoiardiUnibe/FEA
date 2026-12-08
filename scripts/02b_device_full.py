@@ -3,7 +3,9 @@ Full EVOQUE-like device for one heart = polymeric cuff contact surface (expander
 modelled as beam centre lines and ball tips.
 Geometry is decided in this script while script 03 translates it into Abaqus-readable keywords.
 
-Sizing: from IFU table directly, ISOTROPIC scale s = D/44 for every part (cuff, anchors, balls).
+Sizing: IFU size from the table. CT device package (--device, 02e): one package PER IFU SIZE built with the MEASURED EVOQUE size rule
+(inner frame, sections, height fixed; outer frame + anchors radial) -> used as is (s = 1), its size must equal the IFU size.
+Replica STL (frozen stage 0, no --device): isotropic scale s = D/44.
 
 Landing: anchor-referenced with a rule calibrated on synthetic mean heart from SSM. Device lands along TV axis located and sits at the most atrial position
 for which every ventricular anchor surface vertex lies >=c= cfg.LANDING_CLEARANCE mm VENTRICULAR of the local planned annulus height z_ring(theta) fitted earlier:
@@ -148,7 +150,14 @@ def main():
     print(f"{a.id}: d_perim {plan['d_perim_mm']:.1f} mm, d_max {plan['d_max_mm']:.1f} mm ({cfg.SIZING_PHASE}) -> EVOQUE {size} mm: {note}")
     if size is None:
         raise SystemExit(f"FLAG {a.id}: no IFU size ({note}) -> not deployed")
-    s=size/44.0
+    if a.device:
+        size_pkg= float(json.loads((cfg.DEVICES / a.device / "device.json").read_text())["size_mm"])
+        if abs(size_pkg-size)>1e-6:
+             raise SystemExit(f"{a.id}: IFU size {size} mm but package {a.device} is {size_pkg:g} mm -> build it first: "
+                             f"python 02e_device_microct.py --size {size} --out evoque_{size}_ct_lc")
+        s = 1.0
+    else:
+        s=size/44.0
     prof,z_mid=skin_profile(cfg.DEVICES/a.device,s) if a.device else d02.expander_profile(m,size,cfg.NATIVE_LEAFLET_THICKNESS)[:2]
     th=np.linspace(0,2*np.pi, NTHETA, endpoint=False); npf=len(prof)
     cuff = np.stack([prof[:, 0][None, :] * np.cos(th)[:, None], prof[:, 0][None, :] * np.sin(th)[:, None],
