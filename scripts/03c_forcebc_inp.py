@@ -31,6 +31,11 @@ coordinates, written by 07f from the first run of this device), the per-angle st
 (< CRIMP_CLEAR -> stop: this heart needs a deeper crimp); 07f always verifies the ACTUAL clearance at the end of step 1.
 Usage: python 03c_forcebc_inp.py --id SYN_0001 --level L3 --tag cen_hard_ramp0.2_fbc [--device replica_44] [--mesh frame_hex] [--lam 0.60]
 (after 03 --full with the same tag; run_batch does both)
+
+python 03c_forcebc_inp.py --air --device evoque_44_ct_lc --mesh frame_hex_h202nl3     -> runs/_device/<device>/air_<mesh>/<device>_<mesh>_air.inp
+--air: DEVICE-LEVEL crimp + release in AIR (no heart, no anchors, no room skin; package frame = world): the same frame, ties, plates, delivery
+       point, materials, contact law (hard, frictionless, default penalty), steps CRIMP / RELEASE / HOLD, mass scaling and hold as the in-heart
+       input -> radial force curve (RRF / COF) and the strut-mesh study (18f, 19f, 20f, 20g)
 """
 import argparse
 import json
@@ -90,27 +95,36 @@ def count_nodes(lines):
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--id",default="SYN_0001"); ap.add_argument("--level",default="L3");ap.add_argument("--tag",required=True)
+    ap.add_argument("--id",default="SYN_0001"); ap.add_argument("--level",default="L3");ap.add_argument("--tag",default="",help="in-heart run tag (not with --air)")
     ap.add_argument("--device",default=cfg.DEVICE);ap.add_argument("--mesh",default="frame_hex", help="02d mesh file stem in the device folder")
     ap.add_argument("--lam", type=float, default=cfg.CRIMP_LAMBDA_MAX, help="crimp ratio (device-calibrated; lower it only for a heart flagged by the clearance check)")
     ap.add_argument("--t_crimp",type=float,default=cfg.T_CRIMP);ap.add_argument("--dt_frame",type=float,default=cfg.DT_FRAME)
     ap.add_argument("--mu_wall",type=float,default=0.0, help="friction coefficient on the frame-wall pair only (DSKIN_S-WALL_INNER); 0 = frozen frictionless")
     ap.add_argument("--skirt",action="store_true",help="include the PET skirt shell (S4R); default OFF : sealing only, no hoop load on an under-expanded frame, abort cause of early trial runs")
     ap.add_argument("--hold", type=float, default=0.2, help="hold duration (s, before time scaling) so the frame settles before the QoIs are read")
+    ap.add_argument("--air",action="store_true", help="device-level crimp + release in air (no heart): radial force + strut-mesh study")
     a=ap.parse_args()
-    skirt_on=a.skirt
-    run=cfg.RUNS/a.id; name = f"{a.id}_{a.level}_{a.tag}"; dep = run / f"deploy_{a.level}_{a.tag}"; dev = cfg.DEVICES / a.device
-    src, raw = dep / f"{name}.inp", dep / f"{name}_03full.inp"
-    if "*NODE, NSET=EXP_N" in src.read_text():                                 # fresh 03 output -> keep it as the V&V source
-        shutil.copyfile(src, raw)
-    L = raw.read_text().split("\n"); info = json.loads((dep / f"{name}_info.json").read_text())
-    assert info.get("anchors"), "03c needs the FULL-device input (03 --full)"
-    dfull=run/(f"device_full_{a.device}" if (run / f"device_full_{a.device}").exists() else "device_full")  # 02b --device folder, else the frozen one
-    T=np.array(json.loads((dfull/"device_full.json").read_text())["device_to_world"]); Rm,tv=T[:3, :3], T[:3, 3]; Wd = lambda P: world(T, P)
-    s = float(info["time"].get("time_scale", 1.0)); ramp, hold = float(info["time"]["ramp_s"]), a.hold*s # 03 ramp (frozen V&V, 0.2 s after 0.1 s crimp procedure); force-BC hold set here
-    
-    model,anchor_bc,dt_vv=frozen_vv(L,info)
-    model[1]=f"{name}: force controlled deployment (plate crimp + superelastic self-expansion of nitinol like struts of stents, meshed as solid {a.device}, anchors first as in clinical practice). mm t s MPa"
+    skirt_on=a.skirt; air=a.air; dev=cfg.DEVICES/a.device; raw=dfull=None
+    if air:# device level, heart independent: package frame = world, no V&V part, no anchors, no room skin
+        assert not a.tag and a.mu_wall==0, "--air takes no heart options (--tag, --mu_wall)"
+        dep=cfg.RUNS/"_device"/a.device/f"air_{a.mesh}"; dep.mkdir(parents=True,exist_ok=True); name=f"{a.device}_{a.mesh}_air"; src = dep / f"{name}.inp"
+        T = np.eye(4); s = 1.0; ramp, hold = cfg.T_RAMP, a.hold; anchor_bc, dt_vv, L = [], None, []
+        info = dict(id="air", device=a.device, time=dict(ramp_s=ramp, hold_s=hold, time_scale=1.0))
+        model = ["*HEADING", f"{name}: AIR crimp + superelastic release of the solid {a.device} frame (device-level radial force, strut-mesh study). mm t s MPa"]
+    else:
+        assert a.tag, "--tag is required for the in-heart input"
+        run=cfg.RUNS/a.id; name=f"{a.id}_{a.level}_{a.tag}"; dep = run / f"deploy_{a.level}_{a.tag}"
+        src,raw=dep/f"{name}.inp", dep / f"{name}_03full.inp"
+        if "*NODE, NSET=EXP_N" in src.read_text():
+            shutil.copyfile(src, raw)
+        L=raw.read_text().split("\n"); info=json.loads((dep/f"{name}_info.json").read_text())
+        assert info.get("anchors"), "03c needs the FULL-device input (03 --full)"
+        dfull=run/(f"device_full_{a.device}" if (run / f"device_full_{a.device}").exists() else "device_full")  # 02b --device folder, else the frozen one
+        T=np.array(json.loads((dfull/"device_full.json").read_text())["device_to_world"])
+        s = float(info["time"].get("time_scale", 1.0)); ramp, hold = float(info["time"]["ramp_s"]), a.hold*s # 03 ramp (frozen V&V, 0.2 s after 0.1 s crimp procedure); force-BC hold set here
+        model,anchor_bc,dt_vv=frozen_vv(L,info)
+        model[1]=f"{name}: force controlled deployment (plate crimp + superelastic self-expansion of nitinol like struts of stents, meshed as solid {a.device}, anchors first as in clinical practice). mm t s MPa"
+    Rm,tv=T[:3, :3], T[:3, 3]; Wd = lambda P: world(T, P)
     M = np.load(dev / f"{a.mesh}.npz"); SK = np.load(dev / "skirt.npz"); X, H, part = M["X"], M["H"], M["part"]
     PT=np.load(dev/"pattern.npz");ends=[str(e) for e in PT["tie_outer_ends"]] if "tie_outer_ends" in PT.files else ["top","bot"]  # tied outer end circles
     used = np.zeros(len(X), bool); used[H.ravel()] = True; ids = cfg.FORCEBC_IDS; F, S, K = ids["F"], ids["S"], ids["K"]
@@ -157,25 +171,26 @@ def main():
     # ---------------- room skin driven by the untied outer-face strut nodes
     tied=np.zeros(len(X),bool);tied[np.concatenate([M[k] for k in ("o_seam0", "o_seamL", "i_seam0", "i_seamL", "i_top", "i_bot", "t_base")+tuple(f"o_{e}" for e in ends)])]=True
     drv = np.array([v for v in M["o_fout"] if used[v] and not tied[v]])
-    dk, jk = cKDTree(X[drv]).query(Xk, k=4); wk = 1.0 / np.maximum(dk, 1e-3); wk /= wk.sum(1, keepdims=True)
-    w += ["*NODE, NSET=DSKIN_N"] + [f"{K + i + 1}, {f(x)}, {f(y)}, {f(z)}" for i, (x, y, z) in enumerate(Wd(Xk))]
-    w+=["*ELEMENT,TYPE=SFM3D4R,ELSET=DSKIN"] + [f"{K + i + 1}, " + ", ".join(str(K + v + 1) for v in q) for i, q in enumerate(Qk)]
-    w+=["*SURFACE SECTION,ELSET=DSKIN","*EQUATION"]
-    for i in range(len(Xk)):
-        for dof in (1, 2, 3):
-            t_ = [f"{F + drv[jk[i, k]] + 1}, {dof}, {-wk[i, k]:.6f}" for k in range(4)]
-            w += ["5", f"{K + i + 1}, {dof}, 1.0, " + ", ".join(t_[:2]), ", ".join(t_[2:])]
-    w += ["*ELEMENT, TYPE=MASS, ELSET=DSK_MASS"] + [f"{ids['M'] + i + 1}, {K + i + 1}" for i in range(len(Xk))] + ["*MASS, ELSET=DSK_MASS", f"{cfg.SKIN_NODE_MASS:g},"]
+    if not air:
+        dk, jk = cKDTree(X[drv]).query(Xk, k=4); wk = 1.0 / np.maximum(dk, 1e-3); wk /= wk.sum(1, keepdims=True)
+        w += ["*NODE, NSET=DSKIN_N"] + [f"{K + i + 1}, {f(x)}, {f(y)}, {f(z)}" for i, (x, y, z) in enumerate(Wd(Xk))]
+        w+=["*ELEMENT,TYPE=SFM3D4R,ELSET=DSKIN"] + [f"{K + i + 1}, " + ", ".join(str(K + v + 1) for v in q) for i, q in enumerate(Qk)]
+        w+=["*SURFACE SECTION,ELSET=DSKIN","*EQUATION"]
+        for i in range(len(Xk)):
+            for dof in (1, 2, 3):
+                t_ = [f"{F + drv[jk[i, k]] + 1}, {dof}, {-wk[i, k]:.6f}" for k in range(4)]
+                w += ["5", f"{K + i + 1}, {dof}, 1.0, " + ", ".join(t_[:2]), ", ".join(t_[2:])]
+        w += ["*ELEMENT, TYPE=MASS, ELSET=DSK_MASS"] + [f"{ids['M'] + i + 1}, {K + i + 1}" for i in range(len(Xk))] + ["*MASS, ELSET=DSK_MASS", f"{cfg.SKIN_NODE_MASS:g},"]
     # ---------------- device self-contact surfaces (zones overlapping by construction at ties excluded)
     near=np.zeros(len(X),bool); kd=cKDTree(X)
     near[np.unique(np.concatenate([np.array(g_, int) for g_ in kd.query_ball_point(X[np.flatnonzero(tied)], cfg.SELF_CONTACT_EXCL)]))] = True; excl = near[H].any(1)
     w += elset("DC_OUT", eid[(part == 0) & ~excl]) + elset("DC_IN", eid[(part == 1) & ~excl])
-    w+=["*SURFACE,TYPE=ELEMENT,NAME=DCOUT_S","DC_OUT,","*SURFACE,TYPE=ELEMENT,NAME=DCIN_S","DC_IN,","*SURFACE,TYPE=ELEMENT,NAME=DTIP_S","DF_TIP,","*SURFACE,TYPE=ELEMENT,NAME=DOUTALL_S","DF_OUT,","*SURFACE,TYPE=ELEMENT,NAME=DSKIN_S","DSKIN,"]
+    w+=["*SURFACE,TYPE=ELEMENT,NAME=DCOUT_S","DC_OUT,","*SURFACE,TYPE=ELEMENT,NAME=DCIN_S","DC_IN,","*SURFACE,TYPE=ELEMENT,NAME=DTIP_S","DF_TIP,","*SURFACE,TYPE=ELEMENT,NAME=DOUTALL_S","DF_OUT,"] + ([] if air else ["*SURFACE,TYPE=ELEMENT,NAME=DSKIN_S","DSKIN,"])
     w+=["*SURFACE,TYPE=ELEMENT,NAME=DSK_S","DSKIRT,"] if skirt_on else []
     # ---------------- crimp ratio: device-calibrated; start clearance checked if the device's crimped skin is known
     r0 = float(np.hypot(X[used, 0], X[used, 1]).max()) + cfg.PLATE_GAP; lam = a.lam; clear_min = None
     ck = dev / f"crimped_skin_lam{lam:.2f}.npz"
-    if ck.exists():
+    if ck.exists() and not air:
         mp = np.load(run / "mesh" / f"{a.id}_wall_{a.level}_map.npz"); r_ = vtk.vtkXMLUnstructuredGridReader()
         r_.SetFileName(str(run / "mesh" / f"{a.id}_wall_{a.level}.vtu")); r_.Update()
         Wall = vtk_to_numpy(r_.GetOutput().GetPoints().GetData()).astype(float)[mp["coarse_nodes"]]
@@ -206,20 +221,24 @@ def main():
     w += nset("DPADDLES", M["t_end"]) + ["*NODE, NSET=DRP", f"{rp}, {pc[0]:.6f}, {pc[1]:.6f}, {pc[2]:.6f}", "*TRANSFORM, NSET=DRP, TYPE=R",
           ", ".join(f"{v:.6f}" for v in Rm[:, 0]) + ", " + ", ".join(f"{v:.6f}" for v in Rm[:, 1]),
           "*SURFACE, TYPE=NODE, NAME=DPAD_S", "DPADDLES, 1.", f"*COUPLING, CONSTRAINT NAME=DELIVERY, REF NODE={rp}, SURFACE=DPAD_S",
-          "*DISTRIBUTING, WEIGHTING METHOD=UNIFORM", "*ELSET, ELSET=VV_PART", "WALL, ANC_B, " + ", ".join(f"SUP{k}" for k in range(8)),
-          "*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"DFRAME_N, {m['T0']:g}"]
+          "*DISTRIBUTING, WEIGHTING METHOD=UNIFORM"] + ([] if air else ["*ELSET, ELSET=VV_PART","WALL, ANC_B, "+", ".join(f"SUP{k}" for k in range(8))]) + ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"DFRAME_N, {m['T0']:g}"]
+    
     # ---------------- amplitudes, steps
-    t_cr=a.t_crimp*s;t1=max(t_cr,ramp);t2=t1+ramp; t3=t2+hold; back=(cfg.OPEN_LAMBDA-1.0)/(lam-1.0)
+    t_cr=a.t_crimp*s;t1=t_cr if air else max(t_cr,ramp);t2=t1+ramp; t3=t2+hold; back=(cfg.OPEN_LAMBDA-1.0)/(lam-1.0)
     pts_ = [(0.0, 0.0), (t_cr, 1.0)] + ([(t1, 1.0)] if t1 > t_cr + 1e-9 else []) + [(t2, back), (t3, back)]; flat = [f"{x:g}, {y:.6f}" for x, y in pts_]
     w+=["*AMPLITUDE,NAME=CRIMPER,DEFINITION=SMOOTH STEP,TIME=TOTAL TIME"]+ [", ".join(flat[i:i + 4]) for i in range(0, len(flat), 4)]
     Up = [(p, ((lam - 1.0) * r0 * er) @ Rm.T) for p, er in plates]
     dev_pairs=["DPL_S, DOUTALL_S","DPL_S, DTIP_S", "DCOUT_S, DCOUT_S", "DCIN_S, DCIN_S", "DCOUT_S, DCIN_S"] + (["DSK_S, DCIN_S", "DSK_S, DSK_S"] if skirt_on else [])
-    pairs1=dev_pairs+["SKIN_SURF,WALL_INNER","BALL_SURF,WALL_INNER"]
-    pairs2=pairs1+["DSKIN_S,WALL_INNER"]+(["SKINARM_SURF,DSKIN_S"] if any("NAME=SKINARM_SURF" in l for l in L) else [])+["BALL_SURF,DSKIN_S"] # arm skin only if 03 wrote one
-    ABk = np.load(info["anchors"]); rb, ra, Le = float(ABk["ball_r"]), float(ABk["arm_r"]), float(ABk["elem"])     # rigid ball on the beam tip: its rotary inertia is NOT mass-scaled
-    Ib = 0.4 * cfg.NITI_DENSITY * 4.0 / 3.0 * np.pi * rb ** 5; EI = float(info["anchor_model"]["E_eff_MPa"]) * np.pi * ra ** 4 / 4
-    dt_ball = 2.0 * np.sqrt(Ib / (4.0 * EI / Le))                                    # rotational stability limit of the ball-on-beam tip mode
-    dtf = min(a.dt_frame * s, cfg.DT_BALL_SAFETY * dt_ball)                           # frame target (sets the increment) capped below that limit
+    pairs1=dev_pairs+([] if air else ["SKIN_SURF,WALL_INNER","BALL_SURF,WALL_INNER"])
+    pairs2=pairs1 + ([] if air else ["DSKIN_S,WALL_INNER"]+(["SKINARM_SURF,DSKIN_S"] if any("NAME=SKINARM_SURF" in l for l in L) else []) + ["BALL_SURF,DSKIN_S"]) # arm skin only if 03 wrote one
+
+    if air:
+        dt_ball=None; dtf=a.dt_frame*s
+    else:
+        ABk = np.load(info["anchors"]); rb, ra, Le = float(ABk["ball_r"]), float(ABk["arm_r"]), float(ABk["elem"])     # rigid ball on the beam tip: its rotary inertia is NOT mass-scaled
+        Ib = 0.4 * cfg.NITI_DENSITY * 4.0 / 3.0 * np.pi * rb ** 5; EI = float(info["anchor_model"]["E_eff_MPa"]) * np.pi * ra ** 4 / 4
+        dt_ball = 2.0 * np.sqrt(Ib / (4.0 * EI / Le))                                    # rotational stability limit of the ball-on-beam tip mode
+        dtf = min(a.dt_frame * s, cfg.DT_BALL_SAFETY * dt_ball)                           # frame target (sets the increment) capped below that limit
     
 
     def outs(Ts,k):
@@ -229,42 +248,46 @@ def main():
                 "*ENERGY OUTPUT", "ALLKE, ALLIE, ALLAE, ALLVD, ALLWK, ETOTAL","*ENERGY OUTPUT, ELSET=WALL","ALLKE,ALLIE,ALLAE,ALLVD","*ENERGY OUTPUT,ELSET=ANC_B","ALLKE,ALLIE,ALLVD","*ENERGY OUTPUT,ELSET=DFRAME","ALLKE,ALLIE,ALLSE,ALLAE,ALLVD,ALLPD",
                 "*ENERGY OUTPUT,ELSET=DSKIRT","ALLKE,ALLIE,ALLSE,ALLAE","*NODE OUTPUT,NSET=DRP","U1,U2,U3","*NODE OUTPUT, NSET=DPLRP", "U1, U2, U3, RF1, RF2, RF3",
                 "*CONTACT OUTPUT, SURFACE=WALL_INNER","CFN,CAREA"]+(["*CONTACT OUTPUT, SURFACE=DSKIN_S","CFN,CAREA"] if k else []) 
-        if not skirt_on: # drop the skirt output requests (keyword line + its data line)
-            for key in ("*ELEMENT OUTPUT,ELSET=DSKIRT", "*ENERGY OUTPUT,ELSET=DSKIRT"):
-                i=o.index(key); o=o[:i] + o[i+2:]
+        drop=(["*ELEMENT OUTPUT,ELSET=DSKIRT","*ENERGY OUTPUT,ELSET=DSKIRT"] if not skirt_on else [])
+        drop+=(["*ELEMENT OUTPUT,ELSET=WALL","*ELEMENT OUTPUT,ELSET=ANC_B","*ENERGY OUTPUT, ELSET=WALL","*ENERGY OUTPUT,ELSET=ANC_B","*CONTACT OUTPUT, SURFACE=WALL_INNER","*CONTACT OUTPUT, SURFACE=DSKIN_S"] if air else [])
+        for key in drop:
+            if key in o:
+                i=o.index(key); o=o[:i]+o[i+2:]
         return o
 
     st=[]
-    for k, (nm,Ts,pairs) in enumerate([("CRIMP_ANCHORS",t1,pairs1),("RELEASE",ramp,pairs2),("HOLD",hold,None)]):
+    for k, (nm,Ts,pairs) in enumerate([("CRIMP" if air else "CRIMP_ANCHORS",t1,pairs1),("RELEASE",ramp,pairs2),("HOLD",hold,None)]):
         st += [f"*STEP, NAME={nm}, NLGEOM=YES", "*DYNAMIC, EXPLICIT", f", {Ts:g}"]
-        if k == 0:
+        if k == 0 and not air:
             st += [f"*FIXED MASS SCALING, ELSET=VV_PART, DT={dt_vv:g}, TYPE=BELOW MIN"]       # the V&V part exactly as 03 (wall, supports, anchors)
         st += [f"*VARIABLE MASS SCALING, ELSET=DFRAME, DT={dtf:g}, TYPE=BELOW MIN, FREQUENCY={cfg.MS_FREQUENCY}"]   # every step
         if skirt_on:
             st += [f"*VARIABLE MASS SCALING, ELSET=DSKIRT, DT={dtf:g}, TYPE=BELOW MIN, FREQUENCY={cfg.MS_FREQUENCY}"]
         if k == 0:
-            st += ["*BOUNDARY, AMPLITUDE=RAMP"] + anchor_bc + ["*BOUNDARY", "DRP, 3, 6", "DPLRP, 4, 6", "*BOUNDARY, AMPLITUDE=CRIMPER"]
+            st += (["*BOUNDARY, AMPLITUDE=RAMP"] + anchor_bc if anchor_bc else []) + ["*BOUNDARY", "DRP, 3, 6", "DPLRP, 4, 6", "*BOUNDARY, AMPLITUDE=CRIMPER"]
             st += [f"{p}, {d_ + 1}, {d_ + 1}, {u[d_]:.6f}" for p, u in Up for d_ in range(3)]
         if pairs:
             st+=["*CONTACT","*CONTACT INCLUSIONS"]+pairs+["*CONTACT PROPERTY ASSIGNMENT",", , CPROP"]
             if a.mu_wall>0 and "DSKIN_S,WALL_INNER" in pairs: #friction sentitivity for full device BC run, frame wall pair only
                 st+=["DSKIN_S,WALL_INNER,CPROP_MU"]
         st+=outs(Ts,k)+["*END STEP"]
+    if air:
+        w+=["*SURFACE INTERACTION, NAME=CPROP","*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD"]
     if a.mu_wall >0: #same law as CPROP+Coulomb Friction
         w+=["*SURFACE INTERACTION, NAME=CPROP_MU","*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD","*FRICTION",f"{a.mu_wall:g}"]
     src.write_text("\n".join(model + w + st) + "\n")
     n_nodes=count_nodes(model+w)
-    info.update(bc="force", time=dict(info["time"], phases=dict(crimp=[0.0, t_cr], anchors=[0.0, ramp], release=[t1, t2], hold=[t2, t3]), total_s=t3),
+    info.update(bc="force", time=dict(info["time"], phases=dict(crimp=[0.0, t_cr], anchors=[0.0,0.0 if air else  ramp], release=[t1, t2], hold=[t2, t3]), total_s=t3),
                 forcebc=dict(device=a.device, mesh=a.mesh, mesh_qc=json.loads((dev / f"{a.mesh}_qc.json").read_text()), lam=lam, start_clearance_min_mm=clear_min, clear_mm=cfg.CRIMP_CLEAR, r0_plates=r0, open_lambda=cfg.OPEN_LAMBDA, plates=n,
                              t_crimp=t_cr, dt_frame=dtf, dt_vv=dt_vv, alpha_frame=cfg.NITI_ALPHA / s, time_scale=s, ids=ids, niti=cfg.NITI_SE, pet=cfg.PET,
-                             room_mm=cfg.NATIVE_LEAFLET_THICKNESS, device_full=dfull.name,outer_tied_ends=ends,mu_wall=a.mu_wall,skirt=skirt_on, n_hex=int(len(H)), n_frame_nodes=int(used.sum()), n_skin_drivers=int(len(drv)),
+                             room_mm=cfg.NATIVE_LEAFLET_THICKNESS, device_full=dfull.name if dfull else None,air=air,outer_tied_ends=ends,mu_wall=a.mu_wall,skirt=skirt_on, n_hex=int(len(H)), n_frame_nodes=int(used.sum()), n_skin_drivers=int(len(drv)),
                              excluded_from_self_contact=int(excl.sum()), model_nodes_approx=n_nodes, pairs_step1=pairs1, pairs_step2=pairs2,
-                             delivery="DRP: U3, UR1-3 held, U1-U2 free (distributing coupling to the paddle ends)", source_inp=raw.name), dt_ball=dt_ball)
+                             delivery="DRP: U3, UR1-3 held, U1-U2 free (distributing coupling to the paddle ends)", source_inp=raw.name if raw else None), dt_ball=dt_ball)
     (dep / f"{name}_info.json").write_text(json.dumps(info, indent=1))
     assert n_nodes < cfg.MAX_NODES, f"model has ~{n_nodes} nodes > licence cap {cfg.MAX_NODES}"
     print(f"{name}: force BC written ({a.device}/{a.mesh}: {len(H)} hex; lam {lam:.2f}, start clearance {'%.2f mm' % clear_min if clear_min is not None else 'not yet known (07f checks)'}; "
-          f"s {s:.2f}: crimp {t_cr:g} s, anchors {ramp:g} s, release {t1:g}-{t2:g} s, hold to {t3:g} s; dt_frame {dtf:g} s, alpha {cfg.NITI_ALPHA / s:g}/s; "
-          f"V&V DT {dt_vv:g} s; ~{n_nodes} nodes)")
+          f"s {s:.2f}: crimp {t_cr:g} s, anchors {0 if air else ramp:g} s, release {t1:g}-{t2:g} s, hold to {t3:g} s; dt_frame {dtf:g} s, alpha {cfg.NITI_ALPHA / s:g}/s; "
+          f"V&V DT {dt_vv if dt_vv else '-'} s; ~{n_nodes} nodes)")
 
 if __name__=="__main__":
     main()
