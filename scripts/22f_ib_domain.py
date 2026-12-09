@@ -12,9 +12,11 @@ the structure is immersed in an arbitrary cartesian fluid grid and interpolation
 coupling 1= one-way FSI, motion prescribed to represent cardiac motion, device carried by the wall through the union points eventually.
 coupling 2= two-way interaction for the bio-prosthetic leaflets that modulate the fluid velocity and pressure fields with their deformation due to viscous forces.
 Lagrangian spacing: regions coarser than h are refined by EXACT linear subdivision (no geometric change); IB rule h <= 0.5 x grid spacing.
-PART 2: PET SKIRTS (outer, inner, atrial join) carried by the deformed frame. The 28 mm prosthetic leaflets and their sutures are added in
+PART 2: Polymer fabric SKIRTS (outer, inner, atrial and ventricular join) carried by the deformed frame. The 28 mm prosthetic leaflets and their sutures are added in
 the FSI model (not here); 22f reports the inner-skirt diameter and the room it leaves for them.
-PART 3: NATIVE LEAFLETS (uniform literature height + thickness, base lengths = fractions of the annulus perimeter), captured in the FEA room.
+PART 3: NATIVE LEAFLETS idealized semilunar sheets (literature max height at 18 mm and 0.5 mm thickness, base lengths as fractions
+of the annulus perimeter), hinged ON the wall mesh along the deformed FEA annulus (shared nodes to ensure watertight domain), lying in the FEA room 
+against the device, captured by the anchor hooks.
 PART 4: QC + OUTPUTS: device dimensions deformed vs package (same material points: metal lumen D, outer D, height), crossing QC of the sheets,
 one combined mesh (vtu + gmsh msh) with cell data region_id / body_id / coupling and the TRICUSPID-ANNULUS node set (point data tv_annulus,
 annulus_dist_mm; msh physical point group TV_ANNULUS_NODES) to ramp the prescribed wall motion near the device. No flow extensions (not
@@ -35,7 +37,7 @@ import vtk
 from matplotlib.path import Path as MplPath
 from scipy.interpolate import splprep, splev 
 from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import connected_components, dijkstra
 import fea_config as cfg
 from scipy.ndimage import maximum_filter1d, minimum_filter1d, gaussian_filter1d, gaussian_filter
 
@@ -46,10 +48,11 @@ ROLE = dict(WALL="endocardium = FEA inner surface; motion prescribed", ANNULUS="
             FRAME="nitinol frame = boundary of the deformed FEA hexes; carried with the wall", ANCHOR="anchor = FEA arm contact skin + PET-covered ball; carried with the wall")
 OPEN = {"SVC": 10, "IVC": 11, "RVOT": 12}                       # FEA wall-mesh point_data "patch" code of each SSM opening (cap footprint)
 UNION = {1: "SEAL_ZONE", 2: "ANCHOR_ARM", 3: "ANCHOR_BALL"}   # SEAL_ZONE = FEA room skin = outer frame + outer skirt + native-leaflet layer
-REG.update(SKIRT_OUTER=30,SKIRT_INNER=31,SKIRT_JOIN=32,NATIVE_SEPTAL=50,NATIVE_POSTERIOR=51,NATIVE_ANTERIOR=52)
+REG.update(SKIRT_OUTER=30,SKIRT_INNER=31,SKIRT_JOIN=32,SKIRT_JOIN_V=33,NATIVE_SEPTAL=50,NATIVE_POSTERIOR=51,NATIVE_ANTERIOR=52)
 ROLE.update(SKIRT="Polymeric fabric sheet (point data thickness_mm), carried by the deformed nitinol frame",NATIVE="Captured native tricuspid valve leaflets: sheet with literature-derived mean values")
 BODY=dict(WALL=1,ANNULUS=1,FRAME=2,ANCHOR=3,SKIRT=4,NATIVE=5) # cell data body id (annulus band belongs to wall body)
 BODY_NAME={1: "WALL", 2: "FRAME", 3: "ANCHOR", 4: "SKIRT", 5: "NATIVE"}
+ORPHAN_MIN_HEX=50 #frame hex islands smaller than this (sharing no node with the frame) are mesher fragments, not device parts
 TV_SET=100 #msh physical point group to identify tricuspid annulus nodes
 PARR=dict(thickness_mm=(np.float32,0.0), union_code=(np.int8,0), union_anchor=(np.int8,-1), cpress_kPa=(np.float32,0.0),fea_node=(np.int64,-1))
 NATIVE_H_MM, NATIVE_T_MM= 18.0, 0.5 # uniform native leaflet height / thickness : cadaver means Sukumaran 2019 + Skwarek 2006 = 18.1 mm; Kong 2018 0.4-0.75 mm)
@@ -83,6 +86,21 @@ def boundary_loops(m):
     while i<len(ln):
         k = ln[i]; ids = ln[i + 1:i + 1 + k]; ids = ids[:-1] if ids[0] == ids[-1] else ids; L.append(P[ids]); i += k + 1
     return L
+
+def cap_loops(m):
+    """close every boundary loop of m with a fan around the loop centroid (anchor arm ends)"""
+    P=np.asarray(m.points); tr=cKDTree(P); F=[m.faces.reshape(-1,4)[:,1:]]; C=[]
+    for L in boundary_loops(m):
+        ids=tr.query(L)[1]; F.append(np.c_[ids,np.roll(ids,-1),np.full(len(ids),len(P)+len(C))]); C.append(L.mean(0))
+    return tri_mesh(np.r_[P,np.array(C).reshape(-1,3)],np.vstack(F)).clean() if C else m
+
+def watertight(u):
+    """per body of the combined mesh: components, open edges, non-manifold edges, boundary loops (closed solid=0 open edges)"""
+    bid=np.asarray(u.cell_data["body_id"]); out={}
+    for b, bn in BODY_NAME.items():
+        if (bid==b).any():
+            m=u.extract_cells(np.flatnonzero(bid==b)).extract_surface().clean(); t_=topology(m); out[bn]=dict(**t_, boundary_loops=len(boundary_loops(m)) if t_["open_edges"] else 0)
+    return out
 
 def topology(m):
     """triangles,points and non-manifold edges, connected components"""
@@ -341,11 +359,13 @@ def frame_regions(Z,lab,X0,U,M,F_,tol):
     """boundary surfaces of the deformed hex mesh per frame part (0 outer, 1 inner, 2 paddles), after the hourglass repair"""
     conn = np.asarray(Z["frame_conn"]); part = M["part"][np.asarray(Z["frame_el"]) - F_ - 1]; nodes = np.unique(conn); rows = np.searchsorted(lab, nodes)
     ix=np.searchsorted(nodes,conn); Ur,fixed=hourglass_repair(U[rows],ix,tol);Xd=X0[rows] + Ur; out,per= {},[]
-    for pk, nm in ((0, "FRAME_OUTER"), (1, "FRAME_INNER"), (2, "FRAME_PADDLES")):
-        out[nm]=tag(pv.UnstructuredGrid({pv.CellType.HEXAHEDRON: ix[part==pk]}, Xd),nm);per.append(int(fixed[np.unique(ix[part==pk])].sum()))
+    nh=len(ix); A=coo_matrix((np.ones(nh*8),(np.repeat(np.arange(nh),8),ix.ravel())),shape=(nh,len(nodes))).tocsr()     # hexes sharing a node = connected
+    _,cl=connected_components(A@A.T,directed=False); sz=np.bincount(cl); keep=sz[cl]>=ORPHAN_MIN_HEX                      # 02d sliver drops can cut 2-6 hex fragments loose
+    for pk, nm in ((0, "FRAME_OUTER"), (1, "FRAME_INNER"), (2, "FRAME_PADDLES")):                                     # cap_loops: holes left where crushed hexes collapse
+        out[nm]=tag(cap_loops(tag(pv.UnstructuredGrid({pv.CellType.HEXAHEDRON: ix[(part==pk)&keep]}, Xd),nm)),nm);per.append(int(fixed[np.unique(ix[part==pk])].sum()))
     corr=np.linalg.norm(Ur-U[rows],axis=1)
     return out, dict(rule=f"hourglass repair: nodes deviating > {tol} mm from the hex-mean field are replaced by it", nodes_repaired=int(fixed.sum()), of=len(nodes),
-                                         max_correction_mm=round(float(corr.max()), 3), repaired_nodes_outer_inner_paddles=per), X0[rows], Ur, nodes
+                                         max_correction_mm=round(float(corr.max()), 3), repaired_nodes_outer_inner_paddles=per, orphan_hexes_dropped=int((~keep).sum()),orphan_islands=int((sz<ORPHAN_MIN_HEX).sum()),orphan_rule=f"hex islands < {ORPHAN_MIN_HEX} hexes sharing no node with the frame (02d mesher slivers, free in the FEA) are not part of the device"), X0[rows], Ur, nodes
 
 def anchor_parts(inp,lab,X0,U):
     """anchors exactly as in the FEA: arm skin (SKIN_E, SFM3D4R contact skin of the beam) + rigid ball (BALLk_E, SFM3D3), deformed
@@ -387,10 +407,12 @@ def skirts(SK,M,T,Xf0,Uf,fr,o,n_ax):
     Rb=gaussian_filter1d(np.array([np.median(ri[np.abs(zi-z)<hs]) for z in zb]),1.0,mode="nearest")-tP/2       # inner-face radius per row - t/2
     G=np.stack([np.c_[R*np.cos(ths),R*np.sin(ths),np.full(ncs,z)] for z,R in zip(zb,Rb)])
     nj=max(1,int(np.ceil(np.linalg.norm(Xs[:ncs]-G[0],axis=1).max()/hs))); J=np.stack([Xs[:ncs]+(G[0]-Xs[:ncs])*k/nj for k in range(nj+1)])
+    kv=int(np.argmin(np.abs(zb-Xs[-ncs:,2].mean()))); nv_=max(1,int(np.ceil(np.linalg.norm(Xs[-ncs:]-G[kv],axis=1).max()/hs)))   # ventricular join: outer last row -> inner row at the same z
     So,Si,Sj=defm(Xs).reshape(nrs,ncs,3),defm(G.reshape(-1,3)).reshape(G.shape),defm(J.reshape(-1,3)).reshape(J.shape); clr=tP/2+0.05
     So,po=push_inward(So,fr["FRAME_OUTER"],clr,o,n_ax); Si,pi=push_inward(Si,fr["FRAME_INNER"],clr,o,n_ax); Sj[0],Sj[-1]=So[0],Si[0]   # join stays attached
+    Sv=np.stack([So[-1]+(Si[kv]-So[-1])*k/nv_ for k in range(nv_+1)]); Sv[0],Sv[-1]=So[-1],Si[kv]                 # ruled strip between the DEFORMED edges, end rows shared
     reg={"SKIRT_OUTER":sheet(So.reshape(-1,3),grid_tris(nrs,ncs),"SKIRT_OUTER",tP),"SKIRT_INNER":sheet(Si.reshape(-1,3),grid_tris(len(zb),ncs),"SKIRT_INNER",tP),
-         "SKIRT_JOIN":sheet(Sj.reshape(-1,3),grid_tris(nj+1,ncs),"SKIRT_JOIN",tP)}
+                  "SKIRT_JOIN":sheet(Sj.reshape(-1,3),grid_tris(nj+1,ncs),"SKIRT_JOIN",tP),"SKIRT_JOIN_V":sheet(Sv.reshape(-1,3),grid_tris(nv_+1,ncs),"SKIRT_JOIN_V",tP)}
     C=Si.mean(1); R=np.linalg.norm(Si-C[:,None],axis=-1).mean(1); R=R[(zb>zb[0]+5)&(zb<zb[-1]-5)]   # deformed inner skirt, mid rows (> 5 mm from its ends)
     rules=dict(t_mm=tP,outer="02e package skirt on the inner faces of the OUTER struts",inner=f"inner faces of the INNER struts - t/2, full height (package z {zb[0]:.2f} .. {zb[-1]:.2f})",
                join=f"atrial strip: outer skirt row 0 -> inner skirt row 0 ({nj} rows)",carried_by="IDW (k 12, p 2) of the deformed frame-node displacement",
@@ -398,7 +420,7 @@ def skirts(SK,M,T,Xf0,Uf,fr,o,n_ax):
                inner_skirt_D_mid_mm_min_p50_max=[round(float(2*q),2) for q in (R.min(),np.median(R),R.max())],
                room_to_leaflets_per_side_mm_min_p50=[round(float(q-VALVE_D_MM/2),2) for q in (R.min(),np.median(R))],
                leaflets=f"the {VALVE_D_MM:g} mm prosthetic leaflets + sutures are added in the FSI model, attached to SKIRT_INNER",
-               ventricular_end="interframe space open toward the ventricle (outer crowns free, as on the real device)")
+               ventricular_join=f"ventricular strip: outer skirt last row -> inner skirt row at the same package z ({Xs[-ncs:,2].mean():.2f} -> {zb[kv]:.2f}, {nv_} rows): interframe space closed toward the ventricle (Edwards device)")
     return reg,rules
 
 def circle_fit(x,y):
@@ -441,44 +463,140 @@ def device_dimensions(M,T,nodes,Xf0,Uf,F_,n_ax,mid=5.0):
                                          valve_room_ge_1mm=bool(d["valve_room_per_side_mm_p5"]>=1.0))
     out["PASS"]=bool(all(out["gates"].values())); return out
 
-def native_leaflets(Pa,Sk,room,frame_outer,wo,o,n_ax,e1,th_AS,th_IVC,dz):
-    """three captured native leaflets, ONE continuous mid-surface: hinge on the deformed annulus (per-angle mean r, z of the FEA tv_annulus nodes)
-    -> centre of the local FEA room gap (room skin -> outer strut faces, capped at the room) toward the ventricle -> straight along the device axis;
-    points reaching the wall are draped onto it (t/2 + 0.05 mm on the blood side). Uniform height NATIVE_H_MM, thickness NATIVE_T_MM.
-    Sectors by ARC LENGTH of the hinge from the anteroseptal (AS) commissure (RVOT landmark): SEPTAL, POSTERIOR, ANTERIOR = NATIVE_FRAC of the
-    perimeter, walking toward the IVC side (the shorter arc AS -> IVC = septal side: PS commissure next to the coronary sinus / IVC)"""
-    nrk,nck=Sk.shape[:2]; F_=Sk.reshape(-1,3); r_k,th_k,z_k=cyl(F_,o,n_ax,e1); er=(F_-o-np.outer(z_k,n_ax))/r_k[:,None]
-    gk=np.abs(np.asarray(pv.PolyData(F_).compute_implicit_distance(frame_outer)["implicit_distance"])); off=np.minimum(gk,room)/2
-    Col=(F_-off[:,None]*er).reshape(nrk,nck,3); thc=np.degrees(np.angle(np.exp(1j*np.radians(th_k.reshape(nrk,nck))).mean(0)))
+def wall_hinge(wo,Pa,o,n_ax,e1,nst=720):
+    """closed loop of WALL mesh vertices (indices into wo) along the dformed FEA annulus line,
+    walking only on edges inside the annulus band: target line = per angle mean (r, z) of the FEA tv_annulus nodes (120 bins, Gaussian),
+    nst stations-> nearest band vertex  Dijkstra paths
+    between consecutive stations -> back-and-forth loops removed -> corners cut (j and j+2 sharing a wall edge: no wall triangle with 3 hinge vertices)
+    """
+    P=np.asarray(wo.points); F=wo.faces.reshape(-1,4)[:,1:]; rid =np.asarray(wo.cell_data["region_id"])
+    bv=np.unique(F[rid==REG["ANNULUS_BAND"]]); inb=np.zeros(len(P),bool); inb[bv]=True
+    E=np.unique(np.sort(np.r_[F[:,[0,1]],F[:,[1,2]],F[:,[2,0]]],axis=1),axis=0); E=E[inb[E[:,0]]&inb[E[:,1]]]
+    W=np.linalg.norm(P[E[:,0]]-P[E[:,1]],axis=1); G=coo_matrix((np.r_[W,W],(np.r_[E[:,0],E[:,1]],np.r_[E[:,1],E[:,0]])),shape=(len(P),len(P))).tocsr()
     ra,tha,za=cyl(Pa,o,n_ax,e1); nb=120; b=((tha+180)/360*nb).astype(int)%nb; tc=-180+(np.arange(nb)+0.5)*360/nb; RZ=np.full((nb,2),np.nan)
     for i in np.unique(b):
         RZ[i]=[ra[b==i].mean(),za[b==i].mean()]
     ok=~np.isnan(RZ[:,0]); RZ=np.c_[[np.interp(tc,np.r_[tc[ok]-360,tc[ok],tc[ok]+360],np.r_[RZ[ok,k],RZ[ok,k],RZ[ok,k]]) for k in (0,1)]].T
-    RZ=gaussian_filter1d(RZ,1.0,axis=0,mode="wrap"); sgn=1.0 if (th_IVC-th_AS)%360<180 else -1.0; nth=360; thg=th_AS+sgn*np.arange(nth)*360.0/nth
-    hr,hz=(np.interp((thg+180)%360-180,np.r_[tc-360,tc,tc+360],np.r_[RZ[:,k],RZ[:,k],RZ[:,k]]) for k in (0,1))
-    e2=np.cross(n_ax,e1); ej=np.cos(np.radians(thg))[:,None]*e1+np.sin(np.radians(thg))[:,None]*e2; A=o+hr[:,None]*ej+hz[:,None]*n_ax   # hinge
-    sA=np.r_[0,np.cumsum(np.linalg.norm(np.diff(np.r_[A,A[:1]],axis=0),axis=1))]; per_=sA[-1]; fr_=sA[:-1]/per_
-    cut=np.cumsum([NATIVE_FRAC[k] for k in ("SEPTAL","POSTERIOR","ANTERIOR")]); LF=np.where(fr_<cut[0],"SEPTAL",np.where(fr_<cut[1],"POSTERIOR","ANTERIOR"))
-    nv=int(np.ceil(NATIVE_H_MM/dz))+1; V=np.linspace(0,1,nv)*NATIVE_H_MM; NP=np.zeros((nv,nth,3))
-    for j,t_ in enumerate(thg):
-        c=(thc-t_+180)%360-180; i0=int(np.argmin(np.where(c<=0,-c,1e9))); i1=int(np.argmin(np.where(c>0,c,1e9)))
-        w1=-c[i0]/(c[i1]-c[i0]) if c[i1]!=c[i0] else 0.0; col=(1-w1)*Col[:,i0]+w1*Col[:,i1]                                  # captured column at angle t_
-        kA=int(np.argmin(np.linalg.norm(col-A[j],axis=1))); path=np.vstack([A[j],col[kA:]]); s=np.r_[0,np.cumsum(np.linalg.norm(np.diff(path,axis=0),axis=1))]
-        NP[:,j]=np.c_[[np.interp(np.minimum(V,s[-1]),s,path[:,d_]) for d_ in range(3)]].T+np.outer(np.maximum(V-s[-1],0),n_ax)
-    flat=NP.reshape(-1,3).copy(); d=np.asarray(pv.PolyData(flat).compute_implicit_distance(wo)["implicit_distance"]); mv=d<NATIVE_T_MM/2+0.05
-    if mv.any():
-        cid,cp=wo.find_closest_cell(flat[mv],return_closest_point=True); flat[mv]=cp+wo.cell_data["Normals"][cid]*(NATIVE_T_MM/2+0.05)
-    Tn=grid_tris(nv,nth); cn=Tn[:,0]%nth; reg={}
-    for k in NATIVE_FRAC:
-        nm=f"NATIVE_{k}"; reg[nm]=tag(tri_mesh(flat,Tn[LF[cn]==k]),nm); reg[nm].point_data["thickness_mm"]=np.full(reg[nm].n_points,NATIVE_T_MM,np.float32)
-    rules=dict(height_mm=NATIVE_H_MM,thickness_mm=NATIVE_T_MM,base_fraction=NATIVE_FRAC,annulus_perimeter_mm=round(float(per_),2),
-               base_mm={k:round(float(per_*NATIVE_FRAC[k]),2) for k in NATIVE_FRAC},AS_deg=round(float(th_AS),1),walk="from AS toward the IVC side: "+("+" if sgn>0 else "-")+"theta",
-               room_gap_mm_min_p50=[round(float(gk.min()),3),round(float(np.median(np.minimum(gk,room))),3)],draped_points=int(mv.sum()),of=len(flat),
-               simplifications=["continuous sheet: no commissural clefts, no chordae, no papillary muscles","uniform height, mid-surface + thickness array",
-                                "crosses the anchor arms where they pass the room (real arms pass between chordae)"])
-    return reg,A,rules
+    RZ=gaussian_filter1d(RZ,1.0,axis=0,mode="wrap"); th=-180+(np.arange(nst)+0.5)*360/nst
+    r_,z_=(np.interp(th,np.r_[tc-360,tc,tc+360],np.r_[RZ[:,k],RZ[:,k],RZ[:,k]]) for k in (0,1))
+    e2=np.cross(n_ax,e1); Tg=o+r_[:,None]*(np.cos(np.radians(th))[:,None]*e1+np.sin(np.radians(th))[:,None]*e2)+z_[:,None]*n_ax   # target line
+    seq=bv[cKDTree(P[bv]).query(Tg)[1]]; seq=seq[np.r_[True,seq[1:]!=seq[:-1]]]
+    if seq[0]==seq[-1]:
+        seq=seq[:-1]
+    src=np.unique(seq); _,pred=dijkstra(G,indices=src,return_predecessors=True,limit=8.0); row={v:i for i,v in enumerate(src)}
+    path=[]
+    for a_,b_ in zip(seq,np.r_[seq[1:],seq[:1]]):
+        seg,v=[],b_
+        while v!=a_:
+            seg.append(v); v=pred[row[a_],v]
+            assert v>=0,"annulus band not connected along the hinge"
+        path+=seg[::-1]
+    out,pos=[],{}                                                       # drop back-and-forth loops -> simple cycle
+    for v in path:
+        if v in pos:
+            k=pos[v]; [pos.pop(u) for u in out[k+1:]]; out=out[:k+1]
+        else:
+            pos[v]=len(out); out.append(v)
+    Es=set(map(tuple,E.tolist())); cut=0                                 # cut corners: j and j+2 joined by a wall edge -> drop j+1
+    while True:
+        n_=len(out); keep=np.ones(n_,bool); j=0
+        while j<n_:
+            if keep[j] and keep[(j+1)%n_] and tuple(sorted((out[j],out[(j+2)%n_]))) in Es:
+                keep[(j+1)%n_]=False; cut+=1; j+=2
+            else:
+                j+=1
+        if keep.all():
+            break
+        out=[v for v,k in zip(out,keep) if k]
+    dT=cKDTree(P[out]).query(Tg)[0]
+    return np.array(out),dict(corners_cut=cut,fea_line_to_hinge_mm_p50_max=[round(float(np.median(dT)),3),round(float(dT.max()),3)])
 
-# PART 4: combined outputs
+def zipper(a,b,X):
+    """triangles between two point-index columns a,b (hinge-> free edge), shorter diagonal first"""
+    T,i,j=[],0,0
+    while i<len(a)-1 or j<len(b)-1:
+        if i==len(a)-1 or (j<len(b)-1 and np.linalg.norm(X[a[i]]-X[b[j+1]])<np.linalg.norm(X[a[i+1]]-X[b[j]])):
+            T.append((a[i],b[j],b[j+1])); j+=1
+        else:
+            T.append((a[i],b[j],a[i+1])); i+=1
+    return T
+
+def native_leaflets(wo,Pa,Sk,room,frame_outer,parts,o,n_ax,e1,th_AS,th_IVC,dz):
+    """ 3 captured leaflets (native) idealised SEMILUNAR sheets (scallops not modelled to the fullest extent of anatomy realism),
+    mid-surface + thickness NATIVE_T_MM:
+    HINGE= wall_hinge (wall vertices= leaflet row 0, shared nodes -> sealed on the wall).
+    Sectors by arc length of the hinge from the anteroseptal (AS) commissure (RVOT landmark): SEPTAL, POSTERIOR, ANTERIOR= native_frac of the 
+    annular perimeter, walking toward the IVC side in the antomical landmark map.
+    Free-edge height per leaflet h(u) = NATIVE_H_MM sqrt(1 - (2u - 1)^2), u = 0..1 along its base (commissures at the hinge).
+    Column per hinge vertex (monotone angle): hinge -> centre of the local FEA room gap (room skin -> outer strut faces, capped at the room) toward
+    the ventricle -> straight along the axis. CAPTURE: a column ends 0.2 mm before it comes within t/2 + 0.2 mm of an anchor ARM (free edge in the
+    hook); near a BALL it is pushed inward to t/2 + 0.05 mm from it; free edge = min(semilunar, capture), min filter + Gaussian, never above.
+    Points reaching the wall are lifted to the blood side by min(t/2 + 0.05, v) (v = distance along the leaflet from the hinge)
+    """
+    H,t,names=NATIVE_H_MM, NATIVE_T_MM, ("SEPTAL","POSTERIOR","ANTERIOR")
+    Pw=np.asarray(wo.points); hv,hrep=wall_hinge(wo,Pa,o,n_ax,e1); A=Pw[hv]; N=len(hv); th_h=cyl(A,o,n_ax,e1)[1]
+    sgn=1.0 if (th_IVC-th_AS)%360<180 else -1.0                                                     # walk from AS toward the IVC side
+    if np.sign(np.diff(np.unwrap(np.radians(np.r_[th_h,th_h[:1]]))).sum())!=sgn:
+        hv,A,th_h=hv[::-1],A[::-1],th_h[::-1]
+    k0=int(np.argmin(np.abs((th_h-th_AS+180)%360-180))); hv,A,th_h=np.roll(hv,-k0),np.roll(A,-k0,0),np.roll(th_h,-k0)
+    sA=np.r_[0,np.cumsum(np.linalg.norm(np.diff(np.r_[A,A[:1]],axis=0),axis=1))]; per=sA[-1]
+    lin=th_h[0]+sgn*360.0*sA[:N]/per; dev=gaussian_filter1d((th_h-lin+180)%360-180,4.0,mode="wrap")   # column angles MONOTONE along the hinge
+    thm=sgn*np.maximum.accumulate(sgn*(lin+dev)); thm=(thm+180)%360-180                                 # (the wall-edge hinge zig-zags)
+    jb=[int(np.argmin(np.abs(sA[:N]-c))) for c in (np.r_[0,np.cumsum([NATIVE_FRAC[k] for k in names])]*per)[:-1]]+[N]   # commissure vertices
+    nrk,nck=Sk.shape[:2]; F_=Sk.reshape(-1,3); r_k,th_k,z_k=cyl(F_,o,n_ax,e1); er=(F_-o-np.outer(z_k,n_ax))/r_k[:,None]
+    gk=np.abs(np.asarray(pv.PolyData(F_).compute_implicit_distance(frame_outer)["implicit_distance"])); Col=(F_-(np.minimum(gk,room)/2)[:,None]*er).reshape(nrk,nck,3)
+    thc=np.degrees(np.angle(np.exp(1j*np.radians(th_k.reshape(nrk,nck))).mean(0)))
+    dv=0.1; nsv=int(np.ceil((H+2)/dv))+1; Vs=np.arange(nsv)*dv; PATH=np.zeros((N,nsv,3))
+    for j,t_ in enumerate(thm):
+        c=(thc-t_+180)%360-180; i0=int(np.argmin(np.where(c<=0,-c,1e9))); i1=int(np.argmin(np.where(c>0,c,1e9)))
+        w1=-c[i0]/(c[i1]-c[i0]) if c[i1]!=c[i0] else 0.0; col=(1-w1)*Col[:,i0]+w1*Col[:,i1]                                  # room column at angle t_
+        kA=int(np.argmin(np.linalg.norm(col-A[j],axis=1))); path=np.vstack([A[j],col[kA:]]); s=np.r_[0,np.cumsum(np.linalg.norm(np.diff(path,axis=0),axis=1))]
+        PATH[j]=np.c_[[np.interp(np.minimum(Vs,s[-1]),s,path[:,d_]) for d_ in range(3)]].T+np.outer(np.maximum(Vs-s[-1],0),n_ax)
+    flat=PATH.reshape(-1,3); Lcap=np.full(N,np.inf); mvb=np.zeros(len(flat),bool); obst={}
+    if parts:
+        obst=dict(arms=pv.merge([a_ for a_,b_ in parts.values()]),balls=pv.merge([b_ for a_,b_ in parts.values()]))
+        db=np.asarray(pv.PolyData(flat).compute_implicit_distance(obst["balls"])["implicit_distance"]); cb=t/2+0.05; mvb=np.abs(db)<cb   # pinched by the balls
+        rv=flat-o-np.outer((flat-o)@n_ax,n_ax); rv/=np.linalg.norm(rv,axis=1,keepdims=True); flat[mvb]-=(cb-np.abs(db[mvb]))[:,None]*rv[mvb]
+        da=np.abs(np.asarray(pv.PolyData(flat).compute_implicit_distance(obst["arms"])["implicit_distance"])).reshape(N,nsv); hit=da<t/2+0.2
+        Lcap=np.where(hit.any(1),Vs[np.argmax(hit,1)]-0.2,np.inf)                                    # captured: column ends before the arm
+    PATH=flat.reshape(N,nsv,3); hs=np.zeros(N)
+    for k in range(3):
+        j0,j1=jb[k],jb[k+1]; u=(sA[np.arange(j0,j1)]-sA[j0])/(sA[j1]-sA[j0]); hs[np.arange(j0,j1)%N]=H*np.sqrt(np.clip(1-(2*u-1)**2,0,None))
+    f=np.minimum(hs,Lcap); ww=max(3,int(round(3.0/(per/N))))                                         # free edge: semilunar, capped by the hooks, smooth
+    fe=np.clip(np.minimum(f,gaussian_filter1d(minimum_filter1d(f,ww,mode="wrap"),ww/3,mode="wrap")),0,None)
+    X,cols=[],{}
+    for jj in range(N):                                                                               # column jj: row 0 = wall vertex, rows every dz up to fe
+        v=np.r_[np.arange(0,fe[jj],dz),fe[jj]] if fe[jj]>1e-6 else np.r_[0.0]
+        if len(v)>2 and v[-1]-v[-2]<0.3*dz:
+            v=np.r_[v[:-2],v[-1]]
+        Pj=np.c_[[np.interp(v,Vs,PATH[jj,:,d_]) for d_ in range(3)]].T; Pj[0]=A[jj]; cols[jj]=(list(range(len(X),len(X)+len(Pj))),v); X.extend(Pj)
+    X=np.asarray(X); vv=np.zeros(len(X))
+    for ids,v in cols.values():
+        vv[ids]=v
+    d=np.asarray(pv.PolyData(X).compute_implicit_distance(wo)["implicit_distance"]); off=np.minimum(t/2+0.05,vv); mv=(d<off)&(vv>0)   # lift grows from 0 at the hinge
+    if mv.any():
+        cid,cp=wo.find_closest_cell(X[mv],return_closest_point=True); X[mv]=cp+wo.cell_data["Normals"][cid]*off[mv][:,None]
+    reg={}
+    for k,nm in enumerate(names):                                                                     # commissure columns shared by neighbouring leaflets
+        T_=np.asarray(sum((zipper(cols[j%N][0],cols[(j+1)%N][0],X) for j in range(jb[k],jb[k+1])),[]),np.int64)
+        T_=T_[(T_[:,0]!=T_[:,1])&(T_[:,1]!=T_[:,2])&(T_[:,0]!=T_[:,2])]; u_=np.unique(T_)
+        reg[f"NATIVE_{nm}"]=tag(tri_mesh(X[u_],np.searchsorted(u_,T_)),f"NATIVE_{nm}"); reg[f"NATIVE_{nm}"].point_data["thickness_mm"]=np.full(len(u_),t,np.float32)
+    Fw=wo.faces.reshape(-1,4)[:,1:]; We=set(map(tuple,np.sort(np.r_[Fw[:,[0,1]],Fw[:,[1,2]],Fw[:,[2,0]]],axis=1).tolist()))
+    allv=np.concatenate([np.asarray(m.points) for m in reg.values()]); capt=np.isfinite(Lcap)&(Lcap<hs)
+    mind=lambda S: round(float(np.abs(np.asarray(pv.PolyData(allv).compute_implicit_distance(S)["implicit_distance"])).min()),3)
+    rules=dict(height_mm=H,thickness_mm=t,shape="semilunar: h(u) = H sqrt(1 - (2u - 1)^2) per leaflet (half-ellipse, commissures at the hinge), scallops not modelled",
+               base_fraction=NATIVE_FRAC,annulus_perimeter_mm=round(float(per),2),base_mm={k:round(float(per*NATIVE_FRAC[k]),2) for k in names},
+               hinge=dict(rule="closed loop of WALL mesh edges inside ANNULUS_BAND along the deformed FEA annulus line; leaflet row 0 = these wall vertices (shared nodes)",
+                          vertices=int(N),on_wall_edges=all(tuple(sorted((int(hv[j]),int(hv[(j+1)%N])))) in We for j in range(N)),**hrep),
+               capture=dict(rule="column ends 0.2 mm before it comes within t/2 + 0.2 mm of an anchor ARM (free edge seated in the hook); near the balls pushed inward to t/2 + 0.05",
+                            columns_captured=int(capt.sum()),of=int(N),free_edge_mm_min_at_captured=round(float(fe[capt].min()),2) if capt.any() else None,ball_pushed_points=int(mvb.sum())),
+               free_edge_mm_p50_max=[round(float(np.median(fe)),2),round(float(fe.max()),2)],AS_deg=round(float(th_AS),1),
+               walk="from AS toward the IVC side: "+("+" if sgn>0 else "-")+"theta",draped_points=int(mv.sum()),of=int(len(X)),
+               min_distance_mm={**{k:mind(S) for k,S in obst.items()},"frame_outer":mind(frame_outer)},
+               column_angle="monotone along the hinge (smoothed deviation from the arc-length angle)",
+               simplifications=["semilunar idealisation: no scallops, clefts, chordae or papillary muscles","mid-surface + thickness array",
+                                "captured leaflet length beyond the anchor hook not modelled (folded tissue)"])
+    return reg,A,rules
 
 def combine(regions,Pa):
     """One mesh only of every region, shared points merged (the wall regions join along their common edges), cell data region_id / body_id /
@@ -573,7 +691,7 @@ def main():
     fr, rep, Xf0, Uf, fnod = frame_regions(Z, lab, X0, U, M, fb["ids"]["F"], a.hg_tol); regions.update(fr); rules["frame"] = rep
     parts = anchor_parts(inp, lab, X0, U) if info.get("anchors") else {}
     for k, (arm, ball) in parts.items():
-        regions[f"ANCHOR_{k}"] = tag(subdivide(pv.merge([arm, ball]), a.h), f"ANCHOR_{k}")
+        regions[f"ANCHOR_{k}"] = tag(subdivide(pv.merge([cap_loops(arm), ball]), a.h), f"ANCHOR_{k}") #arm tube acpped at both ends, closed
     print("2 device: " + ", ".join(f"{k} {v.n_cells}" for k, v in fr.items()) + f" triangles; hourglass repair {rep['nodes_repaired']} of {rep['of']} frame nodes "
           f"(max {rep['max_correction_mm']} mm; outer/inner/paddles {rep['repaired_nodes_outer_inner_paddles']}); anchors {len(parts)} (FEA arm skin + ball)")
 
@@ -615,10 +733,11 @@ def main():
     tv = cn[np.asarray(g.point_data["tv_annulus"])[cn] == 1] + 1; r_ = np.searchsorted(lab, tv); Pa = X0[r_] + U[r_]        # deformed FEA annulus nodes
     ix = np.searchsorted(lab, fb["ids"]["K"] + 1 + np.arange(len(SK["Xk"]))); Sk = (X0[ix] + U[ix]).reshape(*rows_of(SK["Xk"]), 3)
     th = {nm: float(cyl(geo[nm][0], oc, n_ax, e1)[1][0]) for nm in ("RVOT", "IVC")}
-    nat, hinge, rules["native"] = native_leaflets(Pa, Sk, float(fb.get("room_mm", 1.0)), fr["FRAME_OUTER"], wo, oc, n_ax, e1, th["RVOT"], th["IVC"], a.native_dz)
-    regions.update(nat); lines["NATIVE_HINGE"] = hinge; rn = rules["native"]
-    print(f"6 native: height {NATIVE_H_MM} mm, t {NATIVE_T_MM} mm, annulus perimeter {rn['annulus_perimeter_mm']} mm -> base {rn['base_mm']} mm, AS {rn['AS_deg']} deg "
-          f"({rn['walk']}), draped {rn['draped_points']} of {rn['of']} points, room gap min/p50 {rn['room_gap_mm_min_p50']} mm")
+    nat,hinge, rules["native"]=native_leaflets(wo,Pa,Sk,float(fb.get("room_mm",1.0)),fr["FRAME_OUTER"], parts,oc,n_ax,e1,th["RVOT"],th["IVC"],a.native_dz)
+    regions.update(nat); lines["NATIVE_HINGE"]=hinge; rn=rules["native"]; hn= rn["hinge"]; cp_=rn["capture"]
+    print(f"6 native: semilunar H {NATIVE_H_MM} mm, t {NATIVE_T_MM} mm, perimeter {rn['annulus_perimeter_mm']} mm -> base {rn['base_mm']} mm, AS {rn['AS_deg']} deg ({rn['walk']}); "
+          f"hinge {hn['vertices']} wall vertices (on wall edges {hn['on_wall_edges']}, FEA line -> hinge p50/max {hn['fea_line_to_hinge_mm_p50_max']} mm); "
+          f"captured {cp_['columns_captured']} of {cp_['of']} columns; free edge p50/max {rn['free_edge_mm_p50_max']} mm; draped {rn['draped_points']} of {rn['of']}; min distance {rn['min_distance_mm']} mm")
     
     # step 4 QC of the mesh
     qc["regions"]= {k: dict(topology=topology(m),quality=quality(m),area_mm2=round(float(m.area),1)) for k,m in regions.items()}
@@ -654,7 +773,7 @@ def main():
             if gname(k) in ("SKIRT", "NATIVE"):
                 X["self"][k] = crossings(regions[k])[0]
         anc = [k for k in regions if gname(k) == "ANCHOR"]
-        pairs = [("SKIRT_OUTER", "FRAME_OUTER"), ("SKIRT_OUTER", "FRAME_INNER"), ("SKIRT_INNER", "FRAME_INNER"), ("SKIRT_JOIN", "FRAME_OUTER"), ("SKIRT_JOIN", "FRAME_INNER")]
+        pairs = [("SKIRT_OUTER", "FRAME_OUTER"), ("SKIRT_OUTER", "FRAME_INNER"), ("SKIRT_INNER", "FRAME_INNER"), ("SKIRT_JOIN", "FRAME_OUTER"), ("SKIRT_JOIN", "FRAME_INNER"),("SKIRT_JOIN_V","FRAME_OUTER"),("SKIRT_JOIN_V","FRAME_INNER")] + [("SKIRT_JOIN_V",q) for q in anc]
         pairs += [(f"NATIVE_{k}", q) for k in NATIVE_FRAC for q in ["FRAME_OUTER", "FRAME_INNER", "SKIRT_OUTER", "WALL"] + anc]
         for p_, q_ in pairs:
             n_, ids_ = crossings(regions[p_], walls if q_ == "WALL" else regions[q_])
@@ -686,6 +805,16 @@ def main():
                           bodies={bn: int((bid == b).sum()) for b, bn in BODY_NAME.items()})
     print(f"8 combined: {u.n_points} points ({qc['combined']['points_merged']} shared points merged), {u.n_cells} triangles, bodies {qc['combined']['bodies']}; "
           f"tricuspid-annulus node set {len(tvn)} nodes (up to {qc['combined']['tv_annulus_dist_mm_max']} mm from the FEA annulus line)")
+    T3=u.cells_dict[pv.CellType.TRIANGLE]; sh=np.intersect1d(np.unique(T3[bid==BODY["WALL"]]),np.unique(T3[bid==BODY["NATIVE"]])) #hinge nodes are shared
+    qc["watertight"]=wt=dict(bodies=watertight(u),native_hinge_nodes_shared_with_wall=int(len(sh)), native_hinge_vertices=rules["native"]["hinge"]["vertices"],
+                             expected=dict(WALL="1 component, 0 non-manifold, open only at the SSM openings (1 loop each)", FRAME=
+                                           "closed solids (0 open edges)", ANCHOR="closed (arm tube capped and ball)",SKIRT="one sheet: outer + atrial join + ventricular join; open only at the inner skirt ventricular edge (1 loop)",
+                                           NATIVE="open sheets attached to the wall along the hinge (shared nodes)" ))
+    b_ = wt["bodies"]; wt["PASS"] = bool(b_["WALL"]["components"] == 1 and b_["WALL"]["nonmanifold_edges"] == 0 and b_["WALL"]["boundary_loops"] == len(ops)
+                                         and b_["FRAME"]["open_edges"] == 0 and b_.get("ANCHOR", {}).get("open_edges", 0) == 0 and b_["SKIRT"]["boundary_loops"] == 1
+                                         and len(sh) >= wt["native_hinge_vertices"])
+    print("9 watertight: " + "; ".join(f"{k} comp {v['components']} open {v['open_edges']} loops {v['boundary_loops']}" for k, v in b_.items())
+          + f"; native hinge {len(sh)}/{wt['native_hinge_vertices']} nodes shared with the wall -> {'PASS' if wt['PASS'] else 'FLAG'}")
     meta = dict(run=name, frame=a.frame, time_s=tf, units="mm", coordinates="world (SSM / CT frame of the heart)", h_mm=a.h,
                 regions={k: dict(id=REG[k], body=BODY[gname(k)],coupling=COUPLING[gname(k)], role=ROLE[gname(k)], file=f"regions/{k}.vtp", triangles=int(m.n_cells)) for k, m in regions.items()},
                 coupling={"1": "one-way, motion prescribed", "2": "two-way FSI"}, openings={k: {q: v for q, v in o.items() if q != "PASS"} for k, o in ops.items()},
