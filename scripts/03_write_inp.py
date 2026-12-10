@@ -229,6 +229,7 @@ def main():
     ap.add_argument("--friction",type=float,default=cfg.FRICTION,help="Coulomb friction coefficient (0 = frictionless, the default)")
     ap.add_argument("--ramp",type=float,default=cfg.T_RAMP,help="smooth-step ramp duration in s (rate-sensitivity runs)")
     ap.add_argument("--tag",default="",help="variant label: deploy_<level>_<tag>")
+    ap.add_argument("--support",default=cfg.SUPPORT_MODE, choices=("none","normal","normal_graded"),help="outer-wall springs: normal_graded = frozen (none within SUPPORT_D_ON of the TV ring); normal = springs everywhere incl. the annulus (confinement diagnostic)")
     ap.add_argument("--k_scale",type=float,default=1.0,help="support-spring stiffness scale (sensitivity 0.1 / 10); 1 = frozen cfg.SUPPORT_K")
     ap.add_argument("--full",action="store_true",help="full device of 02b:device_full/cuff.vtp + compliant anchors (default: pilot cuff only, device/expander.vtp)")
     ap.add_argument("--device_full", default="device_full",help="02b output folder (device_full = frozen replica; device_full_<device> = 02b --device)")
@@ -347,15 +348,15 @@ def main():
     #graded outer support
     n_spr,k_tot=0,0.0
 
-    if cfg.SUPPORT_MODE!="none":
+    if a.support!="none":
         ids,A,N=outer_support(X,T,T10,surf==2)
         weight=np.ones(len(ids))
-        if cfg.SUPPORT_MODE=="normal_graded":
+        if a.support=="normal_graded":
             d_ring=cKDTree(X[pd["tv_annulus"]==1]).query(X10[ids])[0] #distance of each outer node to the TV ring
             weight=grade(d_ring,cfg.SUPPORT_D_ON,cfg.SUPPORT_RAMP)
         blocks,n_spr,k_tot=support_blocks(X10,ids,A,N,weight,cfg.SUPPORT_K*a.k_scale)
         w+=blocks
-        print(f"support '{cfg.SUPPORT_MODE}': {len(ids):,} outer midside nodes, {n_spr:,} with a spring, total stiffness {k_tot:,.0f} N/mm")
+        print(f"support '{a.support}': {len(ids):,} outer midside nodes, {n_spr:,} with a spring, total stiffness {k_tot:,.0f} N/mm")
     n_total=len(X10)+len(E) + n_spr +n_anc
     print(f"nodes in the job: {n_total:,} (license cap {cfg.MAX_NODES:,})")
     assert n_total<cfg.MAX_NODES, "above the license node cap: must use a coarser mesh level, remove unnecessary refinement"
@@ -389,7 +390,7 @@ def main():
     #what the post processing needs to know about input
     info = {"id": a.id, "level": a.level, "name": name, "fea_repo": git_hash(cfg.SCRIPTS), "shape_repo": git_hash(cfg.SHAPE_SCRIPTS),
             "n_corner_nodes": len(X), "n_nodes": len(X10), "n_tets": len(T), "n_lid_nodes": int(lid.sum()), "n_expander_nodes": len(E),
-            "n_springs": n_spr, "support": {"mode": cfg.SUPPORT_MODE, "k_area": cfg.SUPPORT_K*a.k_scale,"k_scale":a.k_scale, "d_on": cfg.SUPPORT_D_ON, "ramp": cfg.SUPPORT_RAMP, "total_N_per_mm": k_tot},
+            "n_springs": n_spr, "support": {"mode": a.support, "k_area": cfg.SUPPORT_K*a.k_scale,"k_scale":a.k_scale, "d_on": cfg.SUPPORT_D_ON, "ramp": cfg.SUPPORT_RAMP, "total_N_per_mm": k_tot},
             "material": {"model": mat["law"], "name": mat["name"], "params": {k: v for k, v in mat.items() if k not in ("law", "name")}, "E_MPa": None if a.mat else a.E, "nu": None if a.mat else cfg.NU, "C10": C10, "D1": D1, "assumed": True, "annulus_band": dict(bmat, band_mm=cfg.ANNULUS_BAND_MM, n_tets=int(band.sum())) if band.any() else None},
             "time": {"ramp_s": ramp, "hold_s": hold, "dt_target_s": dt,"time_scale":s_t}, "friction": a.friction,"penalty_scale":a.penalty,"element_output":{"keys":"ESEDEN,EVOL,S,LE,ELASE,EMSF","interval":cfg.ELEM_OUT_INTERVAL},"tag":a.tag, "expander_node0": EXP_NODE0,
             "device":str(device),"anchors":str(anchors or ""), "cuff_wall_contact": a.contact,"axis_rule":dev_rec.get("axis_rule","mec"),"axis_offset_e1e2_mm":dev_rec.get("axis_offset_e1e2_mm",[0.0,0.0]),

@@ -11,7 +11,7 @@ import argparse, json, re
 import fea_config as cfg
 
 # anchor item names written by 03c. The left boundary keeps DSKIN_* (room skin) out.
-ANC = re.compile(r"(?<![A-Z0-9_])(ANC\d*_[NB]\b|ANC_B\b|BALL\w*|SKIN\d+_\d+|SKINS\d+_\d+|SKIN_(E|N|SURF|MASS)\b|CPL\d+_\d+)", re.I)
+ANC = re.compile(r"(?<![A-Z0-9_])(ANC\d*_[NB]\b|ANC_B\b|BALL\w*|SKIN\d+_\d+|SKINS\d+_\d+|SKIN_(E|N|SURF|MASS|ARM)\b|SKINARM_SURF\b|CPL\d+_\d+)", re.I)
 
 
 def data_end(lines, i):

@@ -117,7 +117,7 @@ def main():
         ax.text(i, e["crimp"][k]["rate_free"] / 2, f"{e['crimp'][k]['rate_free']:.1f}", ha="center", va="center", fontsize=9, color="white", weight="bold")
     ax.set_xticks(x, [m.replace("frame_hex_", "") for m in a.meshes]); ax.set_ylabel("mean radial force over 0.90-0.75 D0 (N)"); ax.set_ylim(0, bot.max() * 1.25)
     ax.legend(frameon=False, fontsize=8, loc="upper left"); ax.grid(axis="y", color=GRID, lw=0.6)
-    ax.set_title("(c) where the plate work goes (crimp): the mesh difference\nsits in damping + inertia (added mass grows with refinement)", loc="left", fontsize=10)
+    ax.set_title("(c) where the plate work goes (crimp): damping + inertia grow with\nthe added mass; the rate-free (blue) part is the decision QoI", loc="left", fontsize=10)
     # (d) difference vs the finest mesh
     ax = fig.add_subplot(g[1, 0:2]); y = np.arange(len(rows))[::-1]
     ax.axvspan(-100 * TOL, 100 * TOL, color=BAND, zorder=0); ax.axvline(0, color=MUTED, lw=0.8)
@@ -130,7 +130,7 @@ def main():
     for i in range(len(a.meshes) - 1):
         ax.plot([], [], "o", mfc=COL[i], mec=COL[i], label=f"{a.meshes[i].replace('frame_hex_', '')} (filled = decision QoI, open = raw/info)")
     ax.legend(frameon=False, fontsize=8.5, loc="upper right")
-    ax.set_title("(d) mesh effect on the device QoIs: rate-free forces + strains are mesh-robust; the raw plate forces are not (rate artifact)", loc="left", fontsize=10)
+    ax.set_title("(d) mesh effect on the device QoIs (filled = decision: rate-free forces + strains; open = raw plate forces, rate-contaminated)", loc="left", fontsize=10)
     # (e) table + decision
     ax = fig.add_subplot(g[1, 2]); ax.axis("off")
     cells = [["hex / frame nodes"] + [f"{q['hex']:,} / {q['nodes']:,}" for q in Q],
@@ -145,11 +145,12 @@ def main():
         cell.set_edgecolor(GRID)
         if c_ == ich + 1: cell.set_facecolor("#eaf2fc")
     ax.text(0.0, 0.30, "decision", fontsize=10, weight="bold", transform=ax.transAxes)
-    ax.text(0.0, 0.27, verdict + "\n\nWhy not finer: h0.145 exceeds the licence node cap in the heart; h0.16 NL2 gives the same rate-free response "
-            "with one layer less (literature >= 3 through thickness). In-heart QoIs are read after settling (v -> 0), where damping + inertia vanish: "
+    ax.text(0.0, 0.27, verdict + f"\n\nWhy not finer: {a.meshes[ref].replace('frame_hex_', '')} needs {heart[ref]:,} in-heart nodes "
+            f"({'over' if heart[ref] >= NODE_CAP else 'under'} the {NODE_CAP:,} licence cap). In-heart QoIs are read after settling (v -> 0), where damping + inertia vanish: "
             "only the rate-free response acts. Settling gate checked per run (07f).", fontsize=8.5, va="top", wrap=True, transform=ax.transAxes)
     ax.set_title("(e) budget, numerical checks, decision", loc="left", fontsize=10)
-    fig.suptitle(f"{dev}: strut-mesh justification in air (frame only, lam {cfg.CRIMP_LAMBDA_MAX}, crimp {cfg.T_CRIMP} s, release {cfg.T_RAMP} s, "
+    tph = json.loads((cfg.RUNS / "_device" / dev / f"air_{a.chosen}" / f"{dev}_{a.chosen}_air_info.json").read_text())["time"]["phases"]   # times of the runs read
+    fig.suptitle(f"{dev}: strut-mesh justification in air (frame only, lam {cfg.CRIMP_LAMBDA_MAX}, crimp {tph['crimp'][1] - tph['crimp'][0]:g} s, release {tph['release'][1] - tph['release'][0]:g} s, "
                  f"same dt_frame for all meshes)", fontsize=12.5, x=0.02, ha="left")
     out = cfg.RUNS / "_device" / dev / "mesh_study"; out.mkdir(exist_ok=True)
     fig.savefig(out / "mesh_justification.png", dpi=150, bbox_inches="tight"); plt.close(fig)
