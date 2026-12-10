@@ -57,6 +57,9 @@ TV_SET=100 #msh physical point group to identify tricuspid annulus nodes
 PARR=dict(thickness_mm=(np.float32,0.0), union_code=(np.int8,0), union_anchor=(np.int8,-1), cpress_kPa=(np.float32,0.0),fea_node=(np.int64,-1))
 NATIVE_H_MM, NATIVE_T_MM= 18.0, 0.5 # uniform native leaflet height / thickness : cadaver means Sukumaran 2019 + Skwarek 2006 = 18.1 mm; Kong 2018 0.4-0.75 mm)
 NATIVE_FRAC=dict(SEPTAL=0.36,POSTERIOR=0.25, ANTERIOR=0.39) #base length / annulus perimeter (Sukumaran 2019: 42.4 / 28.6 / 46.0 of 116.6 mm)
+
+REG_SOLID=dict(WALL_SOLID=60,WALL_SOLID_INNER=61,WALL_SOLID_OUTER=62,WALL_SOLID_RIM=63) #thick wall: tets volume and its closed boundaries
+SUB8=np.array([[0,4,6,7],[4,1,5,8],[6,5,2,9],[7,8,9,3],[4,9,5,6],[4,9,6,7],[4,9,7,8],[4,9,8,5]]) # C3D10 -> 8 linear tets through the mid-side nodes
 VALVE_D_MM=28.0 # Edwards EVOQUE specification sheet: technical data for every size (lumen of geometric orifice area given the bioprosthetic valve)
   
 # helpers
@@ -282,6 +285,17 @@ def cap_cells(F,inside,patch,code):
     cap = inside & (comp == np.bincount(comp[pp]).argmax())
     return cap[F].any(1), int(len(np.unique(comp[inside])))
 
+def cutter_field(X0,rim,heart_c, depth, floor=None, band=2.0):
+    """cookie cutter scalar of one SSM opening at undeformed positions X0 (any point set: wall surface or wall solid)
+    min(inside distance to ssm outline, height above the floor)>0 =removed. Returns the scalar and the opening geometry"""
+    c,n,e1,e2,O,hk=ssm_outline(rim,heart_c);Q=X0-c;d=Q@n
+    sh = np.full(len(X0), -99.0); nb = np.flatnonzero(np.linalg.norm(Q, axis=1) < 2.0 * np.abs(O).max() + depth + 10)
+    di=inside_distance(np.c_[Q[nb] @ e1, Q[nb] @ e2], O); fl=np.full(len(nb),hk.min()-depth)
+    if floor is not None:                     # notch repair: local floor (floor_profile) in the valley sectors, only within `band` mm of the outline
+        tc,fv=floor; fth=np.interp(np.degrees(np.arctan2(Q[nb]@e2,Q[nb]@e1)),np.r_[tc-360,tc,tc+360],np.r_[fv,fv,fv]); fl=np.where(di<band,np.maximum(fl,fth),fl)
+    sh[nb]=np.minimum(di,d[nb]-fl)
+    return sh,(c,n,e1,e2,O,hk)
+
 
 def cookie_cut(s,X0,rim,code,heart_c,snap,depth,floor=None,band=2.0):
     """remove one SSM cap with a cookie cutter: the wall piece connected to the cap whose projection on the SSM rim plane lies
@@ -289,12 +303,7 @@ def cookie_cut(s,X0,rim,code,heart_c,snap,depth,floor=None,band=2.0):
     removed: its zero set is the prism over the outline (closed by the floor plane), so the rim projects EXACTLY onto the SSM outline
     (SSM diameter + centre); the rim heights follow the wall. Computed on the undeformed positions X0 (the SSM frame); the clip is applied
     to the deformed wall. Scalar SNAP (|s_| < snap -> +-snap): the rim never passes microns from a point (no slivers), it moves <= snap. """
-    c,n,e1,e2,O,hk=ssm_outline(rim,heart_c); Q=X0-c; d=Q @ n
-    sh = np.full(len(X0), -99.0); nb = np.flatnonzero(np.linalg.norm(Q, axis=1) < 2.0 * np.abs(O).max() + depth + 10)
-    di=inside_distance(np.c_[Q[nb] @ e1, Q[nb] @ e2], O); fl=np.full(len(nb),hk.min()-depth)
-    if floor is not None:                     # notch repair: local floor (floor_profile) in the valley sectors, only within `band` mm of the outline
-        tc,fv=floor; fth=np.interp(np.degrees(np.arctan2(Q[nb]@e2,Q[nb]@e1)),np.r_[tc-360,tc,tc+360],np.r_[fv,fv,fv]); fl=np.where(di<band,np.maximum(fl,fth),fl)
-    sh[nb]=np.minimum(di,d[nb]-fl)
+    sh,geo=cutter_field(X0,rim,heart_c,depth,floor,band)
     F=s.faces.reshape(-1,4)[:,1:]; S, npieces=cap_cells(F,sh>0, np.asarray(s.cell_data["patch"]),code)
     vs = np.unique(F[S]); s2 = sh.copy(); near = vs[np.abs(sh[vs]) < snap]; s2[near] = np.where(sh[near] > 0, snap, -snap)
     s = s.copy(); s.point_data["sh"] = s2
@@ -304,17 +313,17 @@ def cookie_cut(s,X0,rim,code,heart_c,snap,depth,floor=None,band=2.0):
     for m in (kept,rest):
         [m.point_data.remove(k) for k in list(m.point_data) if k != "X0"]; [m.cell_data.remove(k) for k in list(m.cell_data) if k not in ("region_id", "patch")]
     o=pv.merge([rest,kept],merge_points=True).clean(tolerance=1e-9,absolute=True)
-    return o, (c,n,e1,e2,O,hk), dict(cells_clipped=int(S.sum()), points_snapped=int(len(near)), pieces=npieces, area_removed_mm2=round(float(cut.area - kept.area), 1))
+    return o, geo, dict(cells_clipped=int(S.sum()), points_snapped=int(len(near)), pieces=npieces, area_removed_mm2=round(float(cut.area - kept.area), 1))
 
 def open_wall(w,OJ,h,snap,depth,heart_c, win,delta, band):
     """refine to h; remove every SSM cap with the cookie cutter in TWO passes (1: SSM cutter -> rim heights; 2: + notch-repair floor),
     keep the wall's main piece (cap remnants inside an opening are dropped and reported), measure each rim (deformed) against the SSM opening.
     Reported per opening for the IB inflow / outflow conditions: centroid, outward normal (SSM rim plane), D_eq, rim height range,
     floor share, remaining notch depth, SSM axis"""
-    n0=w.n_cells; w=subdivide(w,h); cuts,geo={},{}
+    n0=w.n_cells; w=subdivide(w,h); cuts,geo,floors={},{},{}
     for nm,code in OPEN.items():
         rim=np.array(OJ["rims_mm"][nm]); X0=np.asarray(w.point_data["X0"]); w1,g,_=cookie_cut(w,X0,rim,code,heart_c,snap,depth)
-        tc,fv,fill=floor_profile(*rim_heights(w1,g),win,delta)
+        tc,fv,fill=floor_profile(*rim_heights(w1,g),win,delta); floors[nm]=(tc,fv) #the thick wall must be cut with the same floor
         w,geo[nm],cuts[nm]=cookie_cut(w,X0,rim,code,heart_c,snap,depth,floor=(tc,fv),band=band)
         cuts[nm].update(notch_filled_max_mm=round(float(fill.max()),2),repaired_sectors_deg=round(float((fv>-1e8).mean()*360),1))
     cc=w.connectivity(); rid=np.asarray(cc.cell_data["RegionId"]); big=np.bincount(rid).argmax()
@@ -336,7 +345,7 @@ def open_wall(w,OJ,h,snap,depth,heart_c, win,delta, band):
                        rim_share_on_floor_pct=round(100 * float(floor.mean()), 1), rim_moved_by_fea_mm=round(float(np.linalg.norm(L - L0, axis=1).max()), 3),
                        ssm_axis=OJ[nm]["axis"], ssm_axis_vs_rim_normal_deg=round(float(np.degrees(np.arccos(min(1.0, abs(n @ np.array(OJ[nm]["axis"])))))), 1),
                        rim_points=len(L), cut=cuts[nm], outline=c + np.outer(O[:, 0], e1) + np.outer(O[:, 1], e2), loop=L)
-    return w,ops, len(loops),n0, dropped
+    return w,ops, len(loops),n0, dropped, floors
 
 # FEA device as deployed in deformed state after crimp and release
 
@@ -649,6 +658,74 @@ def union(w,wl,wX,Z,frame,lab,X0,U,parts):
     w.point_data["union_code"]=code; w.point_data["union_anchor"]=kk; w.point_data["cpress_kPa"]=p.astype(np.float32); w.point_data["fea_node"]=node
     return w,float(D[np.arange(len(b)),b].max()) if len(b) else 0.0
 
+#THICK wall for colume based IB coupling
+def wall_solid(run,a,inp,lab,X0,U,OJ,heart_c,floors):
+    """Thick wall = the deformed FEA wall solid itself: very C3D10M split into 8 linear tets through its mid-side nodes (the faces are exactly
+    the 4 sub-facets of the 22f endocardium; thickness = the FEA wall as deployed), opened at the SSM openings with the SAME cutter field
+    and notch floors as the endocardium (cap tets clipped, other tets untouched, main piece kept).
+     Returns the tet grid (deformed, point data X0), its closed boundary (cell data region_id 61 inner / 62 outer / 63 rim, opening code) and cut numbers"""
+    E=inp_elements(inp,"WALL")["WALL"][:,:10]; nl=np.unique(E); r=np.searchsorted(lab,nl); assert np.all(lab[r]==nl), "wall node missing in the results"
+    T=np.searchsorted(nl,E)[:,SUB8].reshape(-1,4); P0=X0[r]; P=P0+U[r]
+    v0=np.einsum("ij,ij->i",np.cross(P0[T[:,1]]-P0[T[:,0]],P0[T[:,2]]-P0[T[:,0]]),P0[T[:,3]]-P0[T[:,0]]); T[v0<0]=T[v0<0][:,[0,2,1,3]]   # positive orientation
+    g=pv.read(run/"mesh"/f"{a.id}_wall_{a.level}.vtu"); corner=nl<=g.n_points; side=np.zeros(len(nl),np.int8); patch=np.zeros(len(nl),np.int32)
+    side[corner]=np.asarray(g.point_data["surface"])[nl[corner]-1]; patch[corner]=np.asarray(g.point_data["patch"])[nl[corner]-1]   # 1 inner, 2 outer, 0 inside
+    for i,j,m in ((0,1,4),(1,2,5),(2,0,6),(0,3,7),(1,3,8),(2,3,9)):                     # mid-side node: on a face if both of its corners are
+        si,sj=side[np.searchsorted(nl,E[:,i])],side[np.searchsorted(nl,E[:,j])]; ok=(si==sj)&(si>0); side[np.searchsorted(nl,E[ok,m])]=si[ok]
+    ug=pv.UnstructuredGrid({pv.CellType.TETRA:T},P); ug.point_data["X0"]=P0; ug.point_data["side"]=side.astype(float); ug.point_data["patch"]=patch.astype(float)
+    ug.point_data["open_code"]=np.zeros(len(P)); cut={}
+    for nm,code in OPEN.items():
+        sh,_=cutter_field(np.asarray(ug.point_data["X0"]),np.array(OJ["rims_mm"][nm]),heart_c,a.cut_depth,floors[nm],a.notch_band)
+        C=ug.cells_dict[pv.CellType.TETRA]; ins=sh>0; Ed=np.r_[C[:,[0,1]],C[:,[1,2]],C[:,[2,3]],C[:,[0,3]]]; Ed=Ed[ins[Ed].all(1)]
+        _,comp=connected_components(coo_matrix((np.ones(len(Ed)),(Ed[:,0],Ed[:,1])),shape=(len(sh),)*2),directed=False)
+        pp=np.flatnonzero(ins&(np.asarray(ug.point_data["patch"])==code)&(np.asarray(ug.point_data["side"])==1))   # the cap = the piece holding this vessel's inner patch
+        capT=(ins&(comp==np.bincount(comp[pp]).argmax()))[C].any(1)
+        vs=np.unique(C[capT]); near=vs[np.abs(sh[vs])<a.snap]; sh[near]=np.where(sh[near]>0,a.snap,-a.snap)   # same snap as the surface: no slivers at nodes
+        ug.point_data["sh"]=sh; kept=ug.extract_cells(np.flatnonzero(capT)).clip_scalar(scalars="sh",invert=True,value=0.0).triangulate()
+        kept.point_data["open_code"]=np.where(np.abs(np.asarray(kept.point_data["sh"]))<1e-9,code,np.asarray(kept.point_data["open_code"]))   # new points = rim
+        ug=pv.merge([ug.extract_cells(np.flatnonzero(~capT)),kept],merge_points=True).clean(tolerance=1e-9); ug.point_data.remove("sh")
+        cut[nm]=dict(tets_clipped=int(capT.sum()),points_snapped=int(len(near)))
+    cc=ug.connectivity(); rid=np.asarray(cc.cell_data["RegionId"]); ug=cc.extract_cells(np.flatnonzero(rid==np.bincount(rid).argmax())).cast_to_unstructured_grid()
+    [ug.point_data.remove(k) for k in list(ug.point_data) if k not in ("X0","side","open_code")]; [ug.cell_data.remove(k) for k in list(ug.cell_data)]
+    sf=ug.extract_surface(pass_pointid=True).triangulate(); F=sf.faces.reshape(-1,4)[:,1:]; oc_,sd=np.asarray(sf.point_data["open_code"])[F],np.asarray(sf.point_data["side"])[F]
+    rim=(oc_>0).all(1); reg=np.where(rim,63,np.where((sd==1).all(1),61,np.where((sd==2).all(1),62,0)))
+    sf.cell_data["region_id"]=reg.astype(np.int32); sf.cell_data["opening"]=np.where(rim,oc_.max(1),0).astype(np.int32)
+    return ug,sf,dict(cut=cut,unclassified_faces=int((reg==0).sum()))
+
+def solid_qc(ug,sf,wall,loops):
+    """thick wall QC: closed boundary (1 component, 0 open / non-manifold edges), tets not inverted, volume
+    tet shape (mean ratio), thickness inner -> outer (deformed and undeformed: same as the FEA), endocardium on the solid's inner
+    face, inner rims on the opening lines, SSM diameter"""
+    C=ug.cells_dict[pv.CellType.TETRA]; P,P0=np.asarray(ug.points), np.asarray(ug.point_data["X0"]); reg=np.asarray(sf.cell_data["region_id"])
+    vol=lambda X: np.einsum("ij,ij->i",np.cross(X[C[:,1]]-X[C[:,0]],X[C[:,2]]-X[C[:,0]]),X[C[:,3]]-X[C[:,0]])/6; v,v0=vol(P),vol(P0)
+    l2=sum(((P[C[:,i]]-P[C[:,j]])**2).sum(1) for i,j in ((0,1),(1,2),(2,0),(0,3),(1,3),(2,3))); mr=12*np.cbrt(np.abs(3*v)**2)/l2   # mean ratio: 1 regular, 0 flat
+    part= lambda r,X: pv.PolyData(X,sf.faces).extract_cells(np.flatnonzero(reg==r)).extract_surface(); th={}
+    for nm,X in (("deformed", np.asarray(sf.points)),("undeformed",np.asarray(sf.point_data["X0"]))):
+        i_,o_=part(61,X),part(62,X); th[nm]=np.percentile(np.abs(pv.PolyData(np.asarray(i_.points)).compute_implicit_distance(o_)["implicit_distance"]),[5,50,95]).round(3).tolist()
+    inner=part(61,np.asarray(sf.points)); dd=np.abs(np.asarray(pv.PolyData(np.asarray(wall.points)).compute_implicit_distance(inner)["implicit_distance"]))
+    rl=boundary_loops(inner); rim={}
+    for k,L in loops.items():                    # 22f opening line -> nearest point on the solid's inner rim polyline (segments, not vertices)
+        M=rl[int(np.argmin([np.linalg.norm(q.mean(0)-L.mean(0)) for q in rl]))]; d=np.full(len(L),np.inf)
+        for p_,q_ in zip(M,np.roll(M,-1,0)):
+            t=np.clip(((L-p_)@(q_-p_))/max((q_-p_)@(q_-p_),1e-30),0,1); d=np.minimum(d,np.linalg.norm(L-p_-np.outer(t,q_-p_),axis=1))
+        rim[k]=[round(float(np.median(d)),3),round(float(d.max()),3)]
+    t_=topology(sf)
+    return dict(tets=int(len(C)),points=int(len(P)), volume_mm3_undeformed_deformed=[round(float(v0.sum()),1), round(float(v.sum()),1)], inverted_tets=int((v<=0).sum()),volume_ratio_min=round(float((v/v0).min()),3),mean_ratio_min_p1=[round(float(mr.min()),4),round(float(np.percentile(mr,1)),3)],surface=t_,
+                faces_inner_outer_rim=[int((reg==r).sum()) for r in (61,62,63)],thickness_mm_p5_p50_p95=th,
+                endocardium_to_inner_face_mm_p99_max=[round(float(np.percentile(dd,99)),4),round(float(dd.max()),4)],inner_rim_to_22f_opening_mm_p50_max=rim,
+                PASS=bool(t_["components"]==1 and t_["open_edges"]==0 and t_["nonmanifold_edges"]==0 and (v>0).all() and (reg>0).all()))
+
+def write_msh_solid(path,ug,sf):
+    """gmsh 2.2 ASCII (mm): 4-node tets pf type 4, in physical volume 60 WALL_SOLID + the boundary triangles (type 2, faces of the tets = conformal)
+    in physical surfaces 61 WALL_SOLID_INNER / 62 WALL_SOLID_OUTER / 63 WALL_SOLID_RIM; node id = WALL_SOLID.vtu index + 1"""
+    P=np.asarray(ug.points); C=ug.cells_dict[pv.CellType.TETRA]; F=np.asarray(sf.point_data["vtkOriginalPointIds"])[sf.faces.reshape(-1,4)[:,1:]]
+    rid=np.asarray(sf.cell_data["region_id"]); nm={v: k for k,v in REG_SOLID.items()}
+    L=["$MeshFormat","2.2 0 8","$EndMeshFormat","$PhysicalNames","4",'3 60 "WALL_SOLID"']+[f'2 {r} "{nm[r]}"' for r in (61,62,63)]
+    L+=["$EndPhysicalNames","$Nodes",str(len(P))]+[f"{i+1} {x:.6f} {y:.6f} {z:.6f}" for i,(x,y,z) in enumerate(P)]+["$EndNodes","$Elements",str(len(C)+len(F))]
+    L+=[f"{i+1} 4 2 60 60 {p+1} {q+1} {s+1} {t+1}" for i,(p,q,s,t) in enumerate(C)]
+    L+=[f"{len(C)+j+1} 2 2 {r} {r} {p+1} {q+1} {s+1}" for j,(r,(p,q,s)) in enumerate(zip(rid,F))]+["$EndElements"]
+    Path(path).write_text("\n".join(L) + "\n")
+
+ 
 def main():
     ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id",default="SYN_0001"); ap.add_argument("--level",default="L3"); ap.add_argument("--tag",required=True)
@@ -676,7 +753,7 @@ def main():
 
     # step 1 wall opened at ssm openings
     w,wl,wX,hc,mdev=wall_surface(run,a,inp,lab,X0,U)
-    w,ops,nloops,n0,dropped=open_wall(w,OJ,a.h,a.snap,a.cut_depth,hc,a.notch_win,a.notch_delta,a.notch_band)
+    w,ops,nloops,n0,dropped,floors=open_wall(w,OJ,a.h,a.snap,a.cut_depth,hc,a.notch_win,a.notch_delta,a.notch_band)
     for nm, o in ops.items():
         lines[f"OPENING_{nm}"] = o.pop("loop"); lines[f"SSM_OUTLINE_{nm}"] = o.pop("outline")      # cut rim + SSM outline (reference for the check)
     geo = {nm: ssm_outline(np.array(OJ["rims_mm"][nm]), hc) for nm in ops}                          # SSM rim plane + outline per opening 
@@ -687,6 +764,13 @@ def main():
               f"outline median/max {o['rim_off_ssm_outline_mm']} mm, rim height {o['rim_height_mm']} mm (landmarks {o['ssm_landmark_height_mm']}), on the floor "
                             f"{o['rim_share_on_floor_pct']} %, notch depth left {o['notch_depth_mm']} mm\n      cut {o['cut']}")
 
+    #step 1b THICK Wall deformed FEA wall solid, same openings (volume based IB: penalization/ volumetric forcing/ IBFE)
+    ws,wss,qc["wall_solid"]=wall_solid(run,a,inp,lab,X0,U,OJ,hc,floors); qc["wall_solid"].update(solid_qc(ws,wss,w,{k: lines[f"OPENING_{k}"] for k in ops}))
+    qs=qc["wall_solid"]; print(f"1b thick wall: {qs['tets']} tets, {qs['points']} points, volume {qs['volume_mm3_undeformed_deformed']} mm3 (undeformed/deformed), "
+          f"inverted {qs['inverted_tets']}, thickness p5/p50/p95 {qs['thickness_mm_p5_p50_p95']} mm, faces inner/outer/rim {qs['faces_inner_outer_rim']}, "
+          f"endocardium on the inner face p99/max {qs['endocardium_to_inner_face_mm_p99_max']} mm, inner rim to the opening lines {qs['inner_rim_to_22f_opening_mm_p50_max']} mm "
+          f"-> {'PASS' if qs['PASS'] else 'FLAG'} (closed {qs['surface']})")
+    
     # ======== STEP 2 device as deployed
     fr, rep, Xf0, Uf, fnod = frame_regions(Z, lab, X0, U, M, fb["ids"]["F"], a.hg_tol); regions.update(fr); rules["frame"] = rep
     parts = anchor_parts(inp, lab, X0, U) if info.get("anchors") else {}
@@ -788,7 +872,10 @@ def main():
         m.save(out/"regions"/f"{k}.vtp")
     for k,L in lines.items():
         pv.lines_from_points(np.r_[L, L[:1]]).save(out / "lines" / f"{k}.vtp")
-    up.save(out/"union_points.vtp")
+    up.save(out/"union_points.vtp"); (out/"wall_solid").mkdir(exist_ok=True)
+    ws.save(out/"wall_solid"/"WALL_SOLID.vtu"); wss.save(out/"wall_solid"/"WALL_SOLID_SURFACE.vtp"); write_msh_solid(out/"wall_solid"/"WALL_SOLID.msh",ws,wss)
+    wh=subdivide(wss.extract_surface(),a.h); [wh.point_data.remove(k) for k in list(wh.point_data) if k!= "X0"]; wh.save(out/"wall_solid"/"WALL_SOLID_SURFACE_h.vtp")
+
     blocks = "\n".join(f'    <DataSet index="{i}" name="{k}" file="regions/{k}.vtp"/>' for i, k in enumerate(regions))   # one named block per region, no copies
     (out / "ib_domain.vtm").write_text(f'<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet" version="1.0">\n  <vtkMultiBlockDataSet>\n{blocks}\n'
                                        '  </vtkMultiBlockDataSet>\n</VTKFile>\n')
@@ -829,6 +916,12 @@ def main():
                                 msh_physical_point_group=dict(tag=TV_SET, name="TV_ANNULUS_NODES"), nodes=qc["combined"]["tv_annulus_nodes"],
                                 use="ramp the prescribed wall displacement toward the device (e.g. weight = smoothstep(annulus_dist_mm / ramp width))"),
                 thickness="sheets (SKIRT_*, NATIVE_*) are mid-surfaces with point data thickness_mm; 0 = boundary surface of a solid",
+                wall_solid=dict(files=dict(tets="wall_solid/WALL_SOLID.vtu (linear tets, deformed, point data X0 = undeformed)", msh="wall_solid/WALL_SOLID.msh (gmsh 2.2: tets in "
+                                "physical volume 60, conformal boundary triangles in 61 inner / 62 outer / 63 rim)", surface="wall_solid/WALL_SOLID_SURFACE.vtp (closed, conformal with the tets)",
+                                surface_h=f"wall_solid/WALL_SOLID_SURFACE_h.vtp (same surface subdivided to h {a.h} mm)"),
+                                rule="the deformed FEA wall (each C3D10M = 8 linear tets through its mid-side nodes, thickness = FEA) opened with the same SSM cutter field + notch floors as the endocardium",
+                                use="volume-based IB coupling (thick solid region: penalization indicator / volumetric forcing / IBFE); WALL_RA/RV/ANNULUS_BAND remain the endocardium surface",
+                                ids=REG_SOLID),
                 lumen=f"inner frame lined by SKIRT_INNER; the {VALVE_D_MM:g} mm prosthetic leaflets and their sutures are added in the FSI model")
     (out / "ib_domain.json").write_text(json.dumps(meta, indent=1, default=float)); (out / "ib_qc.json").write_text(json.dumps(qc, indent=1, default=float))
     print(f"written {len(regions)} regions, {len(lines)} lines, {up.n_points} union points, ib_domain.vtm/.vtu/.msh + msh/<BODY>.msh -> {out} ({time.time() - t0:.0f} s)")
