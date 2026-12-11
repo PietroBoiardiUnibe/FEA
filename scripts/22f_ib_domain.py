@@ -623,6 +623,19 @@ def combine(regions,Pa):
     u.point_data["tv_annulus"]=tv; u.point_data["annulus_dist_mm"]=cKDTree(Pa).query(np.asarray(u.points))[0].astype(np.float32)
     return u
 
+def full_domain(u,ws,Pa):
+    """One vtu for the hand-over: every triangle region of the ib_domain.vtu (thin wall surface, annulu sband, frame, anchors skirt, native leafltes) PLUS the thick wall as
+    linear tets  (region_id 60 WALL_SOLID, body_id 6, cell type tetra, thickness = FEA). Same cell / point arrays: the tets carry the default
+    values (union / thickness 0), tv_annulus 0 and the true distance to the deformed FEA annulus line (annulus_dist_mm: ramp the wall motion on the solid too).
+     The thin wall triangles are the inner face of the solid (same surface , h-refined): hide body 1 or threshold body_id 6 to see only one of them """
+    t=ws.copy(); [t.point_data.remove(k) for k in list(t.point_data)]; [t.cell_data.remove(k) for k in list(t.cell_data)]; n=t.n_cells
+    t.cell_data["region_id"]=np.full(n,REG_SOLID["WALL_SOLID"],np.int32);t.cell_data["body_id"]=np.full(n,6,np.int8); t.cell_data["coupling"]=np.full(n,COUPLING["WALL"],np.int8)
+    for k,(dt,v) in PARR.items():
+        t.point_data[k]=np.full(t.n_points,v,dt)
+    t.point_data["tv_annulus"]=np.zeros(t.n_points,np.int8); t.point_data["annulus_dist_mm"]=cKDTree(Pa).query(np.asarray(t.points))[0].astype(np.float32)
+    return pv.merge([u,t], merge_points=False)
+
+
 def write_msh(path,u,arrays=("tv_annulus","annulus_dist_mm","thickness_mm","union_code")):
     """gmsh 2.2 ASCII (mm) node id= vtu point index +1, one 3-node triangle per cell with physical AND elementary tag = region_id
     (named physical surfaces), the tricuspid-annulus nodes as point elements (type 15) in physical group TV_SET "TV_ANNULUS_NODES",
@@ -880,6 +893,7 @@ def main():
     (out / "ib_domain.vtm").write_text(f'<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet" version="1.0">\n  <vtkMultiBlockDataSet>\n{blocks}\n'
                                        '  </vtkMultiBlockDataSet>\n</VTKFile>\n')
     u = combine(regions, Pa); u.save(out / "ib_domain.vtu"); write_msh(out / "ib_domain.msh", u); (out / "msh").mkdir(exist_ok=True)
+    full=full_domain(u,ws,Pa);full.save(out/"ib_domain_full.vtu")
     bid = np.asarray(u.cell_data["body_id"])
     for b, bn in BODY_NAME.items():                                         # one file per body (node ids local to the file)
         if (bid == b).any():
@@ -909,7 +923,7 @@ def main():
                                                       rule="wall points with FEA contact pressure > 0 at this frame; partner = nearest device contact surface"), rules=rules,
                 device_axis=dict(origin=oc.round(3).tolist(), RA_to_RV=n_ax.round(5).tolist(), e1=e1.round(5).tolist()), device_dimensions=dd,
                 bodies={str(b): bn for b, bn in BODY_NAME.items()},
-                files=dict(regions="regions/<NAME>.vtp, one block each in ib_domain.vtm", combined="ib_domain.vtu (cell data region_id, body_id, coupling)",
+                files=dict(regions="regions/<NAME>.vtp, one block each in ib_domain.vtm", combined="ib_domain.vtu (cell data region_id, body_id, coupling)",full="ib_domain_full.vtu (= combined + thick-wall tets: region_id 60, body_id 6; one file for hand-over)",
                            msh="ib_domain.msh, gmsh 2.2 ASCII: physical surface = region_id (named), node id = vtu index + 1, point data as $NodeData",
                            per_body="msh/<BODY>.msh (node ids local to the file)", tv_annulus="tv_annulus_nodes.csv"),
                 tv_annulus=dict(rule="nodes of the ANNULUS_BAND triangles (FEA wall faces touching a tricuspid-annulus node)", point_data="tv_annulus (0/1), annulus_dist_mm",
