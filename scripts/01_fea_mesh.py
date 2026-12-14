@@ -87,6 +87,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id",default="SYN_0001")
     ap.add_argument("--level", default="L3", choices=sorted(cfg.INNER_FACES))
+    ap.add_argument("--fixed_faces",action="store_true",help="INNER_FACES as is, no size rule")
     a=ap.parse_args()
 
     sys.path.append(str(cfg.SHAPE_SCRIPTS))   # 07a imports mesh_io from its own folder

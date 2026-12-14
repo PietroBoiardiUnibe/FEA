@@ -30,6 +30,8 @@ OUTER_EDGE={"L5":6.5,"L4":4.4,"L3":2.6,"L2":2.0,"L1":2.0} #outer surface edge le
 ZONE_MM=15.0 #close to device where local refinement and sizing of mesh grid elements can be employed to get finest computational discretization of domain
 REFINE_ZONE={"L1":1.5} # L1 = L2 + LOCAL refinement: surface edges / 1.5 inside the device zone (3D ratio ~1.33 there to be correct and consistent when analyzing the GCI
 WALL_THICKNESS=4.0
+ZONE_EDGE_REF={"L3":2.03}# mm: median inner edge in the device zone of the V&V heart (SYN_0001, 12000 faces); 01 SIZE RULE holds it for every heart
+SIZE_TOL=1.10 #zone edge >1.1 x reference (< 1/3 of the L3->L4 grid step, edge ratio 1.41) -> the zone is refined back to the reference
 OFFSET_SPACING=0.4 #mm voxel size of the distance field used to offset the surface
 OFFSET_SIGMA=0.8 #mm gaussian smoothing of the distance field
 
