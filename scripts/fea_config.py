@@ -118,6 +118,8 @@ MIN_CONTACT_PCT=95.0 # share of the ring touching the device
 #full device (RULE, calibrated on SYN001 from SSM N=94)
 LANDING_CLEARANCE=1.75 # c(mm) accounts for th emost intr-annular possible landing with the configured anatomy
 # so that every anchor at /below deformed annulus (On L3 mesh, the sweep was on 1/1.75/2.5)
+LANDING_RULE=(1.41,0.18) # (C0 mm and slope): per-anchor planned clearance c_k=C0 + slope*max(d_k,0),
+#d_k = depth of anchor k's final arm+ball in the UNDEFORMED wall; fitted on 27 anchors at c=1.75 fixed planned clearance (SYN_0001 44, SYN_0003 48, SYN_0005 44): loss = plan - end = -0.007 + 0.182 max(d,0)) sd 0.46 mm -> C0 = 0.5 margin + 2 sd + b0 defensible strategy
 START_CLEAR=0.5 #mm: the started (shifted) anchors sit at least this far inside the blood pool
 ANCHOR_ELEM=0.5 # mm: beam element length = anchor surface edge length
 CUFF_START_GAP=0.3 #mm the crimped cuff starts at least this far inside every anchor arm (anchor cuff contact shall be modelled)

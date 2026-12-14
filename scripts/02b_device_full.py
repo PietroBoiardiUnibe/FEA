@@ -7,9 +7,11 @@ Sizing: IFU size from the table. CT device package (--device, 02e): one package 
 (inner frame, sections, height fixed; outer frame + anchors radial) -> used as is (s = 1), its size must equal the IFU size.
 Replica STL (frozen stage 0, no --device): isotropic scale s = D/44.
 
-Landing: anchor-referenced with a rule calibrated on synthetic mean heart from SSM. Device lands along TV axis located and sits at the most atrial position
-for which every ventricular anchor surface vertex lies >=c= cfg.LANDING_CLEARANCE mm VENTRICULAR of the local planned annulus height z_ring(theta) fitted earlier:
-z_shift = min_v [ z_dev(v) - z_ring(theta_v) ] - c  
+Landing: anchor-referenced. The device moves along the TV axis to the most atrial position at which every anchor k lies >= c_k VENTRICULAR of the
+local planned annulus height z_ring(theta): z_shift = min_k [ min_v (z_dev(v) - z_ring(theta_v)) - c_k ].
+RULE (default, cfg.LANDING_RULE, fitted on 3 hearts / 27 anchors): c_k = C0 + SLOPE * max(d_k, 0), d_k = depth of anchor k's final arm + ball inside the
+UNDEFORMED wall (deep septal anchors lose more clearance in the FEA). d_k depends on z_shift -> fixed-point iteration. --clearance c = one fixed c for every
+anchor (the c 1.75 calibration runs).
 
 Anchors:  centre lines resampled at ~cfg.ANCHOR_ELEM*s (B31 beams), ball centre = last node. Built in the DEPLOYED, stress-free shape and started
           shifted radially INWARD by ONE common shift (smallest that puts every arm/ball point >= cfg.START_CLEAR mm inside the blood pool);
@@ -131,7 +133,7 @@ def skin_profile(dev_dir,s):
 def main():
     ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id",default="SYN_0001")
-    ap.add_argument("--clearance", type=float,default=cfg.LANDING_CLEARANCE,help="c (mm): worst anchor vertex below the local planned annulus")
+    ap.add_argument("--clearance",type=float,default=None, help="FIXED c (mm) for every anchor (reproduces the c 1.75 runs); default = cfg.LANDING_RULE per anchor")
     ap.add_argument("--axis", default=cfg.AXIS_RULE, choices=("centroid","perimeter","mec"), help="cuff axis rule (default: clinical CT convention)")
     ap.add_argument("--device",default="",help="device package with anchors.npz + skirt.npz (02e, e.g. evoque_44_ct); empty = replica STL (frozen stage 0)")
     a=ap.parse_args()
@@ -169,12 +171,10 @@ def main():
     #landing anchor referenced
     ring_th, ring_z=ring_about(plan, off)  # annulus height against the angle about the CUFF axis
     zring=lambda t: np.interp(np.mod(t,2*np.pi), ring_th, ring_z, period=2*np.pi)
-    AV=np.vstack([A.vertices for A in anchors])
-    z_shift = float(np.min(AV[:, 2] - zring(np.arctan2(AV[:, 1], AV[:, 0]))) - a.clearance)
-    planned = [float(np.min(A.vertices[:, 2] - z_shift - zring(np.arctan2(A.vertices[:, 1], A.vertices[:, 0])))) for A in anchors]
-    print(f"landing: c = {a.clearance:g} mm -> z_shift {z_shift:+.2f} mm; {z_mid - z_shift:+.2f} mm VENTRICULAR of the widest-band (pilot) landing")
-    print("planned clearance of each anchor below the local annulus (mm): " + ", ".join(f"{v:.2f}" for v in planned))
+    lowest = np.array([float(np.min(A.vertices[:, 2] - zring(np.arctan2(A.vertices[:, 1], A.vertices[:, 0])))) for A in anchors])  # per anchor: deepest vertex vs the local annulus at z_shift 0
+    z_shift = 0.0                                                         # set by the landing rule below (place() reads it at call time)
 
+    
     def place(P,f=1.0):
         #device to heart; f =radial crimp about the axis, unchanged
         P=np.asarray(P,float)*np.array([f,f,1.0])
@@ -186,12 +186,33 @@ def main():
     # COMPLIANT ANCHORS: beam centre lines (final = deployed, stress-free), ONE common inward start shift
     arm_r, ball_r = (float(dev["arm_r"]) * s, float(dev["ball_r"])) if dev is not None else (ARM_D / 2 * s, BALL_D / 2 * s)
     ball = trimesh.creation.icosphere(subdivisions=2, radius=ball_r)
-    C, B, ER, ET, shifts = [], [], [], [], []
+    paths = []
     for ang in angles:
         P = anchor_path(ang,dev,s) if dev is not None else anchor_path(ang)*s
         arc = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
         ne = max(int(round(arc[-1] / (cfg.ANCHOR_ELEM * s))), 4); ss = np.linspace(0, arc[-1], ne + 1)
-        Cd = np.stack([np.interp(ss, arc, P[:, i]) for i in range(3)], 1)       # resampled centre line, last node = ball centre
+        paths.append(np.stack([np.interp(ss, arc, P[:, i]) for i in range(3)], 1))   # resampled centre line, last node = ball centre
+    depth = lambda: np.array([max(sd(place(Cd)[:-1]).max() + arm_r, sd(place(np.asarray(ball.vertices) + Cd[-1])).max()) for Cd in paths])  # final arm+ball deepest in the UNDEFORMED wall (> 0 = tissue)
+
+    # LANDING (anchor-referenced): every anchor k sits >= c_k VENTRICULAR of the local planned annulus, z_shift = min_k [lowest_k - c_k].
+    # RULE (default): c_k = C0 + SLOPE * max(d_k, 0); d_k depends on the landing -> fixed point (slope < 1: converges in a few passes)
+    C0, SLOPE = cfg.LANDING_RULE
+    c_k = np.full(N_ANCHOR, a.clearance if a.clearance is not None else C0)
+    for it in range(1, 21):
+        z_shift = float(np.min(lowest - c_k)); d_k = depth()
+        if a.clearance is not None:
+            break
+        c_new = C0 + SLOPE * np.clip(d_k, 0.0, None)
+        if np.abs(c_new - c_k).max() < 0.01:
+            break
+        c_k = c_new
+    planned = (lowest - z_shift).tolist()
+    rule = f"fixed c {a.clearance:g} mm" if a.clearance is not None else f"rule c_k = {C0:g} + {SLOPE:g} max(d_k,0) ({it} passes)"
+    print(f"landing: {rule} -> z_shift {z_shift:+.2f} mm; {z_mid - z_shift:+.2f} mm VENTRICULAR of the widest-band (pilot) landing")
+    print("required clearance c_k (mm): " + ", ".join(f"{v:.2f}" for v in c_k))
+    print("planned clearance of each anchor below the local annulus (mm): " + ", ".join(f"{v:.2f}" for v in planned))
+    C, B, ER, ET, shifts = [], [], [], [], []
+    for ang, Cd in zip(angles, paths):
         er_d = np.array([np.cos(np.radians(ang)), np.sin(np.radians(ang)), 0.0])
         er, et = er_d[0] * e1 + er_d[1] * e2, -er_d[1] * e1 + er_d[0] * e2      # radial / tangential unit vectors in the heart frame
         Cw = place(Cd); Bw = place(np.asarray(ball.vertices) + Cd[-1])
@@ -248,7 +269,7 @@ def main():
              **{f"er{k}": ER[k] for k in range(N_ANCHOR)}, **{f"et{k}": ET[k] for k in range(N_ANCHOR)},
              **({"arm_t": float(dev["arm_t"]) * s, "arm_b": float(dev["arm_b"]) * s} if dev is not None and "arm_t" in dev else {}))   # measured arm section (02e 9b) x s
     T = np.eye(4); T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = e1, e2, n, c - z_shift * n          # device -> heart (final)
-    info = dict(id=a.id, device=a.device or "replica STL (frozen stage 0)",size_mm=size, note=note, scale=s, landing="anchor-referenced", clearance_mm=a.clearance, z_shift_device_mm=z_shift,
+    info = dict(id=a.id, device=a.device or "replica STL (frozen stage 0)",size_mm=size, note=note, scale=s, landing="anchor-referenced", clearance_mm=a.clearance, landing_rule=rule, anchor_required_clearance_mm=c_k.tolist(), anchor_depth_undeformed_mm=d_k.tolist(),z_shift_device_mm=z_shift,
                 ventricular_of_widest_band_mm=z_mid - z_shift, anchor_planned_clearance_mm=planned, anchor_angles_deg=angles,
                 oversizing_pct=100 * (size / plan["d_perim_mm"] - 1), expander_r_widest_mm=float(prof[:, 0].max()), sizing_phase=cfg.SIZING_PHASE,
                 axis_rule=a.axis, axis_offset_e1e2_mm=off.tolist(), crimp_cuff=crimp, crimp_cuff_plan=crimp_plan, anchor_start_shift_mm=shift, arm_r_mm=arm_r, ball_r_mm=ball_r,

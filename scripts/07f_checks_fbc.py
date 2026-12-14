@@ -293,7 +293,7 @@ def geometry_checks(Z,info,run,a,W):
             the, he, _ = in_plan(Xe, c, n, e1, e2); cl_end.append(float(np.min(he - rl - zr(the, rz1))))
             thp, hp, _ = in_plan(Cs, c, n, e1, e2); cl_plan.append(float(np.min(hp - rl - zr(thp, rz0))))
         add("geometry","landing: min anchor clearance ventricular of the DEFORMED annulus", min(cl_end), "mm", "> 0 (all anchors)", ok(min(cl_end) > 0),
-                "per anchor:"+",".join(f"{v:.2f}" for v in cl_end) + f" |planned (02b c {dev['clearance_mm']:g}): " + ", ".join(f"{v:.2f}" for v in dev["anchor_planned_clearance_mm"]))
+                "per anchor:"+",".join(f"{v:.2f}" for v in cl_end) + f" |planned (02b {dev.get('landing_rule') or 'c %g mm' % dev['clearance_mm']}): " + ", ".join(f"{v:.2f}" for v in dev["anchor_planned_clearance_mm"]))
         geo.update(anchor_clear_end=cl_end, anchor_clear_plan_remeasured=cl_plan, anchor_clear_plan_02b=dev["anchor_planned_clearance_mm"], anchor_deg=dev["anchor_angles_deg"])
         eb=anchor_bending(Z,A); geo.update(anchor_bend_pct=eb, anchor_section=src)
         add("anchors","anchor bending strain max: end of hold | peak in run",f"{eb[-1].max():.2f} | {eb.max():.2f}", "%", "reported", "INFO",
