@@ -68,10 +68,15 @@ def choose_size(d_perim,d_max, phase):
     Need to validate results of deployment with supporting literature regarding percutaneous TTVR and pre-procedural planning and device sizing.
      The current dataset should be derived from diastolic or mid-diastolic cardiac CT frames """
     sizes=sorted(cfg.EVOQUE_SIZES)
-    for D in sizes:
-        lo,hi,max_len=cfg.EVOQUE_SIZES[D][phase]
-        if lo<=d_perim<=hi and d_max<=max_len:
-            return D, "within the IFU recommended range"
+    valid=[D for D in sizes if cfg.EVOQUE_SIZES[D][phase][0] <= d_perim<=cfg.EVOQUE_SIZES[D][phase][1] and d_max<=cfg.EVOQUE_SIZES[D][phase][2]]
+    if valid: # IFU windows overlap: pick the smallest IFU-valid size whose oversizing is inside the clinical range (Penta 2025)
+        lo_c,hi_c=cfg.CLINICAL["oversizing_range_pct"]; over={D: 100*(D/d_perim -1) for D in valid}
+        alts=f" (IFU-valid: {', '.join(f'{D} mm {over[D]:+.1f} %' for D in valid)})" if len(valid)>1 else ""
+        ok=[ D for D in valid if lo_c<=over[D]<=hi_c]
+        if ok:
+            return ok[0], f"within the IFU range, oversizing {over[ok[0]]:+.1f} % inside the clinical {lo_c:g}-{hi_c:g} %{alts}"
+        D=min(valid,key=lambda x: abs(over[x]-cfg.CLINICAL["oversizing_mean_pct"]))   # none inside: closest to the clinical mean, flagged)
+        return D, f"within the IFU range but oversizing {over[D]:+.1f} % OUTSIDE the clinical {lo_c:g}-{hi_c:g} % (FLAG){alts}"
     if d_perim<cfg.EVOQUE_SIZES[sizes[0]][phase][0]:
         if cfg.SMALL_ANNULUS_POLICY=="oversize":
             return sizes[0], "BELOW the IFU range: smallest size, oversized (flag)"
