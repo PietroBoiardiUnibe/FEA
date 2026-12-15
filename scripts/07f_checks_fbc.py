@@ -27,6 +27,7 @@ import pyvista as pv
 import vtk
 import fea_config as cfg
 import fea_common as fc
+import native_post as nat
 
 GATE=dict(ke_ie=0.05, ke_end=0.01,ae_wall=0.05,ae_frame=0.1,ae_growth=0.01,etotal=0.01,settle=0.01,settle_mm=0.05,penetration=0.3,seal=0.3)
 WINDOW_SETTLE=0.025 # s settling window at the end of hold phase
@@ -309,6 +310,33 @@ def geometry_checks(Z,info,run,a,W):
         add("geometry", "crimp: start clearance of the crimped skin to the wall, end of crimp", cw, "mm", f">= {cfg.CRIMP_CLEAR:g} mm", ok(cw >= cfg.CRIMP_CLEAR),
             f"lam {info['forcebc']['lam']:.2f} (device rule); {line}")
 
+def native_checks(Z,info,dep,name,W):
+    """native leaflet layer (03l): are the new contact pairs numerically sound, and where do the leaflets end up (geometry only: no stress / strain)"""
+    if not nat.present(Z, info):
+        return
+    g = nat.load(dep, name, Z); M = nat.monitor(Z, dep, name, g, W.get("release", (0.0, 0.0))[0]); te = W["hold"][1] if "hold" in W else float(Z["times"][-1])
+    add("leaflets", "wedge mesh: inverted wedges, peak in the run | end of hold", f"{M['inverted_peak']} | {M['inverted_end']}", "n", "= 0 at the end", ok(M["inverted_end"] == 0), f"{len(g['W']):,} C3D6 wedges; V <= 0 = folded wedge")
+    add("leaflets", "wedge volume ratio V/V0 end of hold: min | p1 | wedges below 0.2", f"{M['J_min_end']:.2f} | {M['J_p1_end']:.2f} | {M['crushed_end']}", "", f"min > {nat.J_MIN:g}", ok(M["J_min_end"] > nat.J_MIN), "crushed wedge (same gate as the wall tets)")
+    ke, ie, ae = (hist(Z, f"hist_LEAF_{k}") for k in ("ALLKE", "ALLIE", "ALLAE"))
+    if ke is not None and ie is not None:
+        add("leaflets", "KE/IE LEAF at the end of the hold", 100 * at(ke, te) / at(ie, te), "%", f"< {100 * GATE['ke_end']:g} %", ok(at(ke, te) / at(ie, te) < GATE["ke_end"]), "the leaflets are at rest where the geometry is read")
+        if ae is not None:
+            add("leaflets", "ALLAE/IE LEAF end of hold", 100 * at(ae, te) / at(ie, te), "%", f"< {100 * GATE['ae_frame']:g} %", ok(at(ae, te) / at(ie, te) < GATE["ae_frame"]), "artificial (hourglass) share of the leaflet strain energy (soft layer: energy is small in absolute terms, shape is what matters)")
+    ca, fn = hist(Z, "hist_CAREA_LEAF_S"), hist(Z, "hist_CFNM_LEAF_S")
+    if ca is not None and fn is not None:
+        t0 = ca[np.argmax(ca[:, 1] > 0), 0] if (ca[:, 1] > 0).any() else float("nan")
+        add("leaflets", "contact LEAF_S: first contact | area peak | end of hold", f"{t0:.3f} s | {ca[:, 1].max():.0f} | {at(ca, te):.0f}", "mm2", "", "INFO", "all leaflet pairs (device skin, frame, anchors, balls, wall, self); active from the start of RELEASE")
+        add("leaflets", "contact LEAF_S: force magnitude peak | end of hold", f"{fn[:, 1].max():.3g} | {at(fn, te):.3g}", "N", "", "INFO", "CFNM of the pairs")
+    if "cp_max_end" in M:
+        add("leaflets", "leaflet contact pressure p99 | max end of hold | max in the run", f"{M['cp_p99_end']:.0f} | {M['cp_max_end']:.0f} | {M['cp_max_run']:.0f}", "kPa", "", "INFO", "nodal CPRESS of the leaflet nodes")
+    if "pen_leaf_run" in M:
+        add("leaflets", "leaflet penetration, max in the run", M["pen_leaf_run"], "mm", f"< {GATE['penetration']:g} mm", ok(M["pen_leaf_run"] < GATE["penetration"]), "COPEN < 0 of the leaflet nodes")
+    if "dt_min" in M:
+        add("leaflets", "stable increment: start | minimum (time, element)", f"{M['dt_start']:.2g} | {M['dt_min']:.2g} s ({M['dt_min_t']:.3f} s, el. {M['dt_min_elem']}{' = leaflet' if M['dt_min_leaf'] else ''})", "s", "min >= 0.5 start", ok(M["dt_min"] >= 0.5 * M["dt_start"]), "a leaflet wedge that sets the increment slows the whole run")
+        add("leaflets", "increments after the release start set by a leaflet element", M["leaf_share"], "%", "", "INFO", "share of the .sta rows whose critical element is a leaflet wedge")
+    add("leaflets", "leaflet displacement max, end of hold", M["U_max_end"], "mm", "", "INFO", "largest |U| of any leaflet node")
+
+
 def counts(Z,info,dep,name):
     f=info.get("forcebc",{})
     add("mesh","wall tets (C3D10M)/nodes",f"{info['n_tets']} / {info['n_nodes']}", "", "", "INFO", "L3 frozen")
@@ -345,7 +373,7 @@ def main():
     W = windows(info); print(f"{name}: windows {W}")
     global WINDOW_SETTLE
     WINDOW_SETTLE=0.025*float(info["time"].get("time_scale",1.0)) #settling window stretches with the law's time scale
-    energy_checks(Z, W); force_checks(Z,info,o,ez); wall_checks(Z,info); device_checks(Z,info,o,ez); geometry_checks(Z,info,run,a,W); counts(Z,info,dep,name)
+    energy_checks(Z, W); force_checks(Z,info,o,ez); wall_checks(Z,info); device_checks(Z,info,o,ez); geometry_checks(Z,info,run,a,W); native_checks(Z,info,dep,name,W); counts(Z,info,dep,name)
     post = dep / "post"; post.mkdir(exist_ok=True)
     (post / f"{name}_checks.json").write_text(json.dumps(dict(name=name, device_full=dname, windows=W, rows=rows, geometry=geo), indent=1,
                                                          default=lambda x: x.tolist() if isinstance(x, np.ndarray) else float(x)))

@@ -28,7 +28,7 @@ spec = importlib.util.spec_from_file_location("chk", Path(__file__).with_name("0
 
 SURFACE, INK, INK2, MUTED, GRID, BASE = "#fcfcfb", "#0b0b0b", "#52514e", "#898781", "#e1e0d9", "#c3c2b7"
 BLUE, ORANGE, AQUA, GOLD, RED = "#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#c0392b"
-PART_COL = dict(WALL=BLUE, DFRAME=ORANGE, ANC_B=AQUA, ASM=MUTED)
+PART_COL = dict(WALL=BLUE, DFRAME=ORANGE, ANC_B=AQUA, LEAF=GOLD, ASM=MUTED)
 PHASE_COL = dict(crimp="#f2f1ec", ramp="#f2f1ec", release="#f7f6f2", hold="#eaf2fc")
 
 def style(ax):

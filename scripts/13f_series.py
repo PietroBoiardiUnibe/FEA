@@ -20,6 +20,7 @@ import vtk
 import pyvista as pv
 from vtkmodules.util.numpy_support import numpy_to_vtk
 import fea_config as cfg
+import native_post as nat
 
 def load(name):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py")); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
@@ -105,7 +106,10 @@ def main():
         t_arm, E_arm = (float(AB["arm_t"]), cfg.NITI_SE["E_A"]) if "arm_t" in AB.files else (ANCHOR_T, ANCHOR_E_REAL)   # measured section (02e 9b), else assumed
         for k in range(nA):
             C0 = AB[f"C{k}"] - sh * AB[f"er{k}"]; anc.append((C0, np.searchsorted(lab, np.arange(nid + 1, nid + 1 + len(C0))))); nid += len(C0)
-    col = {k: [] for k in ["wall"] + list(parts) + (["anchors"] if anc else [])}
+    g=nat.load(dep,name,Z) if nat.present(Z,info) else None
+    if g is not None:
+        V0=nat.volume(g["P0"],g["W"]); Wv = g["W"][:, [0, 2, 1, 3, 5, 4]]; cpl = cp_lab >= nat.N0 if cp_lab is not None else None   # VTK wedge: base normal points away from the top
+    col={k: [] for k in ["wall"] + list(parts) +(["anchors"] if anc else []) + (["leaflets"] if g is not None else [])}
     for f, tf in enumerate(t):
         U = Z["U"][f].astype(float)
         Uw = U[wrows]; point = dict(U=Uw, U_mag_mm=np.linalg.norm(Uw, axis=1))
@@ -125,6 +129,12 @@ def main():
             write(ugrid(P0 + Up, loc, vt, cell, dict(U=Up, U_mag_mm=np.linalg.norm(Up, axis=1))), out / f"{nm}_{f:04d}.vtu"); col[nm].append((tf, f"{nm}_{f:04d}.vtu"))
         if anc:
             write(anchor_polydata([C0 + U[i] for C0, i in anc], [AB[f"C{k}"] for k in range(len(anc))], float(AB["arm_r"]), float(AB["ball_r"]), t_arm, E_arm), out / f"anchors_{f:04d}.vtp"); col["anchors"].append((tf, f"anchors_{f:04d}.vtp"))
+        if g is not None:
+            Ul=U[g["rows"]]; P=g["P0"]+Ul; point=dict(U=Ul,U_mag_mm=np.linalg.norm(Ul,axis=1))
+            if cp_lab is not None:
+                cp = np.zeros(len(P)); cp[cp_lab[cpl] - nat.N0] = 1e3 * Z["cpress"][f][cpl]; point["CPRESS_kPa"] = cp
+            cell = dict(sector=g["sector"], v_mm=g["v_mm"], volume_ratio=nat.volume(P, g["W"]) / V0)
+            write(ugrid(P, Wv, vtk.VTK_WEDGE, cell, point), out / f"leaflets_{f:04d}.vtu"); col["leaflets"].append((tf, f"leaflets_{f:04d}.vtu"))
     for k, items in col.items():
         pvd(out / f"{k}.pvd", items)
     print(f"{name}: {len(t)} frames -> {out} ({', '.join(f'{k}.pvd' for k in col)})")

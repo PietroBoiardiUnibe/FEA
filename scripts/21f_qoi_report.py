@@ -24,6 +24,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 import numpy as np
 import fea_config as cfg
+import native_post as nat
 
 spec = importlib.util.spec_from_file_location("chk", Path(__file__).with_name("07f_checks_fbc.py")); chk = importlib.util.module_from_spec(spec); spec.loader.exec_module(chk)
 
@@ -108,6 +109,8 @@ def series(run,tag,a):
     if A is not None:
         eb=chk.anchor_bending(Z,A); S["anc_max"]=(t,eb.max(1)); S["anc_sig"]=(t,A[3][1]*eb.max(1)/100)
         for j in range(eb.shape[1]): S[f"anc_{j}"] = (t, eb[:, j])
+    if nat.present(Z,info):
+        S.update(nat.series(Z, dep, name, nat.load(dep, name, Z)))
     s_t = float(info["time"].get("time_scale", 1.0))                       # law time stretch: compare runs on t / s (same phase positions)
     S = {k: (np.asarray(v[0]) / s_t, v[1]) for k, v in S.items()}
     return dict(tag=tag, name=name, S=S, rows=C["rows"], W={k: (v[0] / s_t, v[1] / s_t) for k, v in C["windows"].items()}, info=info)
@@ -115,12 +118,12 @@ def series(run,tag,a):
 PAGES = [
     ("Energy balance + quasi-static explicit", [
         ("whole model energies", "energy (mJ)", [("E_IE", "internal ALLIE"), ("E_KE", "kinetic ALLKE"), ("E_AE", "artificial ALLAE"), ("E_VD", "viscous ALLVD"), ("E_WK", "external work ALLWK"), ("E_ET", "balance ETOTAL")], [], False),
-        ("kinetic / internal energy per part (gates)", "KE / IE (%)", [("KEIE_WALL", "wall"), ("KEIE_DFRAME", "frame"), ("KEIE_ANC_B", "anchors")], [(5, "5 % (release, hold)"), (1, "1 % end of hold")], True),
-        ("hourglass / internal energy per part (frame / peak IE)", "ALLAE / IE (%)", [("AEIE_WALL", "wall"), ("AEIE_DFRAME", "frame"), ("AEIE_ANC_B", "anchors")], [(5, "wall 5 %"), (10, "frame 10 %")], False),
+        ("kinetic / internal energy per part (gates)", "KE / IE (%)", [("KEIE_WALL", "wall"), ("KEIE_DFRAME", "frame"), ("KEIE_ANC_B", "anchors"), ("KEIE_LEAF", "leaflets")], [(5, "5 % (release, hold)"), (1, "1 % end of hold")], True),
+        ("hourglass / internal energy per part (frame / peak IE)", "ALLAE / IE (%)", [("AEIE_WALL", "wall"), ("AEIE_DFRAME", "frame"), ("AEIE_ANC_B", "anchors"), ("AEIE_LEAF", "leaflets")], [(5, "wall 5 %"), (10, "frame 10 %")], False),
         ("mass scaling factor (EMSF: scaled / physical mass)", "factor (-)", [("ms_frame_med", "frame median"), ("ms_frame_max", "frame max"), ("ms_wall_max", "wall max")], [], True)]),
     ("Contact mechanics (device - tissue)", [
         ("forces on the wall (contact, CFORCE)", "force (N)", [("F_r", "radial F.e_r"), ("F_sum", "sum |F|"), ("F_lat", "net lateral"), ("F_ax", "net axial (+ ventricular)")], [], False),
-        ("contact area", "area (mm2)", [("CA_wall", "wall inner surface"), ("CA_skin", "room skin (leaflet layer)")], [], False),
+        ("contact area", "area (mm2)", [("CA_wall", "wall inner surface"), ("CA_skin", "room skin"), ("CA_leaf", "native leaflets (LEAF_S)")], [], False),
         ("penetration (tracked contact nodes)", "max penetration (mm)", [("pen", "max over nodes")], [(0.3, "gate 0.3 mm"), (0.54, "physical tolerance 0.54 mm (room-strut gap)")], False),
         ("contact pressure on the wall", "pressure (kPa)", [("cp_p99", "p99 (contact nodes)"), ("cp_max", "max")], [], False)]),
     ("Nitinol frame: superelastic sanity (Auricchio-Taylor, Boxwell 2026 Table 2)", [
@@ -148,6 +151,13 @@ def phases(ax,W):
     for ph,(a,b) in W.items():
         ax.axvspan(a,b,color=PHASE_COL.get(ph,"white"),zorder=0,lw=0)
         ax.text((a + b) / 2, 1.0, ph, transform=ax.get_xaxis_transform(), ha="center", va="bottom", fontsize=6.5, color=MUTED)
+
+LEAF_PAGE = ("Native leaflets (03l layer: contact monitoring + wedge shape; geometry only, no stress / strain)", [
+    ("leaflet energies", "energy (mJ)", [("IE_LEAF", "internal ALLIE"), ("LEAF_AE", "artificial ALLAE (hourglass)"), ("LEAF_VD", "viscous ALLVD"), ("LEAF_KE", "kinetic ALLKE")], [], False),
+    ("contact area on the leaflets (all pairs, LEAF_S)", "area (mm2)", [("CA_leaf", "CAREA LEAF_S")], [], False),
+    ("contact pressure on the leaflet nodes", "pressure (kPa)", [("cp_leaf_p99", "p99 (contact nodes)"), ("cp_leaf_max", "max")], [], False),
+    ("wedge shape: smallest volume ratio V / V0 (one bad wedge is enough)", "V / V0 (-)", [("LEAF_Jmin", "min over the wedges")], [(nat.J_MIN, "0.2 crushed"), (0.0, "0 = inverted")], False)])
+
 
 def panel(ax,spec,runs,labels):
     ttl, yl, keys, refs, log = spec; cmp_ = len(runs) > 1; any_ = False
@@ -218,7 +228,7 @@ def main():
     ttl=f"{a.id}: {a.stem.replace('_',' ')} (reference: {labels[0]}; ! = FLAG)"
     with PdfPages(path) as pdf:
         table_pages(pdf,runs,labels,ttl)
-        for head,specs in PAGES:
+        for head,specs in PAGES + ([LEAF_PAGE] if any("IE_LEAF" in R["S"] for R in runs) else []):
             fig, axs = plt.subplots(2, 2, figsize=(16.5, 11.7)); fig.suptitle(head + ("" if len(runs) == 1 else f"   |   {', '.join(labels)}"), x=0.02, ha="left", fontsize=13, weight="bold")
             for ax,sp in zip(axs.flat, specs):
                 panel(ax,sp,runs,labels)
