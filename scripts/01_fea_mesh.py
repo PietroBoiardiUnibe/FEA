@@ -103,14 +103,24 @@ def main():
     #decimate inner ssm generated surface to the target number of faces to run mesh convergence study and make computational bearable
     zone=cfg.REFINE_ZONE.get(a.level) #refinement factor k inside the device zone for local sizing and refinement (None=uniform level)
     ann_tree=cKDTree(P_in[labels["tv_annulus"]==1])
+    #SIZE RULE: the device zone inner edge  (median, faces within ZONE_MM of the annulus) is held at the reference heart's
+    #value ZONE_EDGE_REF[level]; a heart whose zones come out > SIZE_TOL coarser gets its zone refined (k adjusted until the zone edge matches);  outside the zone the level density stays
+    zedge=lambda P,F: float(np.median(np.linalg.norm(P[F[zone_faces(P,F,ann_tree,cfg.ZONE_MM)][:,[1,2,0]]]-P[F[zone_faces(P,F,ann_tree,cfg.ZONE_MM)]],axis=2)))
+    target=cfg.ZONE_EDGE_REF.get(a.level); k_size=1.0
+    ms=pymeshlab.MeshSet(); ms.add_mesh(pymeshlab.Mesh(vertex_matrix=P_in, face_matrix=F_in))
+    ms.meshing_decimation_quadric_edge_collapse(targetfacenum=n_faces, preservenormal=True, planarquadric=True, qualitythr=0.5)
+    P,F=ms.current_mesh().vertex_matrix().astype(float), ms.current_mesh().face_matrix();h0=zedge(P,F)
+    if not zone and not a.fixed_faces and target and h0>cfg.SIZE_TOL*target:
+        for it in range(6):
+            k_size*= h0/target if it==0 else zedge(P,F)/target
+            P,F=refine_zone(P_in,F_in,ann_tree,n_faces,cfg.ZONE_MM,k_size)
+            if abs(zedge(P,F)/target-1)<0.03: break
+    print(f"{a.level}: device-zone inner edge {h0:.2f} mm uniform (reference {target} mm) -> "
+          + (f"size rule: zone refined x {k_size:.3f} -> {zedge(P,F):.2f} mm" if k_size>1 else "no size refinement"))
     if zone:
         P,F=refine_zone(P_in,F_in, ann_tree,n_faces,cfg.ZONE_MM, zone)
-    else:
-        ms=pymeshlab.MeshSet()
-        ms.add_mesh(pymeshlab.Mesh(vertex_matrix=P_in, face_matrix=F_in))
-        ms.meshing_decimation_quadric_edge_collapse(targetfacenum=n_faces,preservenormal=True, planarquadric=True, qualitythr=0.5)
-        m=ms.current_mesh()
-        P,F=m.vertex_matrix().astype(float),m.face_matrix()
+             
+
 
     #outer surface= inner surface offset by outward wall growth, remeshed to outer edge length
     mesh_io = load_module("mesh_io", cfg.SHAPE_SCRIPTS)
@@ -127,6 +137,8 @@ def main():
     miss, ssm_node = tree.query(P)
     assert miss.max() < 1e-4, f"inner vertices are not mesh nodes (worst {miss.max():.2e} mm)"
 
+    near=zone_faces(P,F,ann_tree,cfg.ZONE_MM); e_=lambda f: np.linalg.norm(P[f[:,[1,2,0]]]-P[f],axis=2).ravel()
+    print(f"{a.level}: inner edge median in the device zone {np.median(e_(F[near])):.2f} mm, outside {np.median(e_(F[~near])):.2f} mm")
     print(f"{a.level}: inner {len(P):,} vertices / {len(F):,} faces; outer {len(P_out):,} vertices; {len(tets):,} tets on {len(X):,} corner nodes; "
           f"min tet quality {quality.min():.3f}; {time.time() - t0:.0f} s")
 
