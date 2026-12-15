@@ -134,6 +134,10 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id",default="SYN_0001")
     ap.add_argument("--clearance",type=float,default=None, help="FIXED c (mm) for every anchor (reproduces the c 1.75 runs); default = cfg.LANDING_RULE per anchor")
+    ap.add_argument("--capture",type=float,default=None,help="CAPTURE landing (native-leaflet trial; mm between the leaflet free edge and the root centre line): every anchor ROOT "
+                    "(arm -> frame junction) >= H_k + margin VENTRICULAR of the local annulus, H_k = nominal native-leaflet height at the anchor angle "
+                    "(03l geometry: semilunar, Sukumaran sector fractions from the anteroseptal commissure, scaled by perimeter / 132 mm), so the "
+                    "leaflet is captured between frame and arm ATRIAL of the frame junction (no pinch at the inner leg); the default rule still applies")
     ap.add_argument("--axis", default=cfg.AXIS_RULE, choices=("centroid","perimeter","mec"), help="cuff axis rule (default: clinical CT convention)")
     ap.add_argument("--device",default="",help="device package with anchors.npz + skirt.npz (02e, e.g. evoque_44_ct); empty = replica STL (frozen stage 0)")
     a=ap.parse_args()
@@ -206,8 +210,28 @@ def main():
         if np.abs(c_new - c_k).max() < 0.01:
             break
         c_k = c_new
+
+    cap_note=None
+    if a.capture is not None: # capture landing: anchors below the nominal leaflet free edge
+        L3 = load_module("03l_native_inp"); OJ = json.loads((cfg.HEARTS.parent / "openings" / f"{a.id}.json").read_text())
+        ang_o = lambda k: float(np.degrees(np.arctan2((np.array(OJ[k]["centre_mm"]) - c) @ e2, (np.array(OJ[k]["centre_mm"]) - c) @ e1)))
+        th_AS, th_IVC = ang_o("RVOT"), ang_o("IVC"); sgn = 1.0 if (th_IVC - th_AS) % 360 < 180 else -1.0
+        sc_ = plan["perimeter_mm"] / L3.NATIVE_P_REF; fr_ = np.cumsum([0.0] + [L3.NATIVE_FRAC[k] for k in L3.NAMES])
+        H_k = []
+        for ang in angles:
+            u_ = ((ang - th_AS) * sgn % 360) / 360; i_ = min(int(np.searchsorted(fr_, u_, side="right")) - 1, 2)
+            v_ = (u_ - fr_[i_]) / (fr_[i_ + 1] - fr_[i_]); H_k.append(L3.NATIVE_H_REF[L3.NAMES[i_]] * sc_ * np.sqrt(max(0.0, 1 - (2 * v_ - 1) ** 2)))
+        H_k = np.array(H_k); root_rel = np.array([float(P[0, 2] - zring(np.arctan2(P[0, 1], P[0, 0]))) for P in paths])   # root vs local annulus at z_shift 0
+        z_shift = float(min(np.min(lowest - c_k), np.min(root_rel - H_k - a.capture))); d_k = depth()
+        cap_note_root = (root_rel - z_shift).round(2).tolist()
+        cap_note = dict(margin_mm=a.capture, leaflet_height_at_anchor_mm=H_k.round(2).tolist(), root_depth_below_annulus_mm=cap_note_root, AS_deg=round(th_AS, 1), walk=sgn, scale=round(sc_, 4))
+        rule = f"CAPTURE: root_k >= H_leaflet(theta_k) + {a.capture:g} below the local annulus (and the default rule)"
+        print("capture landing: nominal leaflet height at each anchor (mm): " + ", ".join(f"{v:.1f}" for v in H_k))
+        print("capture landing: anchor root depth below the local annulus (mm): " + ", ".join(f"{v:.1f}" for v in cap_note_root))
+
     planned = (lowest - z_shift).tolist()
-    rule = f"fixed c {a.clearance:g} mm" if a.clearance is not None else f"rule c_k = {C0:g} + {SLOPE:g} max(d_k,0) ({it} passes)"
+    if a.capture is None:
+        rule=f"fixed c {a.clearance:g} mm" if a.clearance is not None else  f"rule c_k = {C0:g} + {SLOPE:g} max(d_k,0) ({it} passes)"
     print(f"landing: {rule} -> z_shift {z_shift:+.2f} mm; {z_mid - z_shift:+.2f} mm VENTRICULAR of the widest-band (pilot) landing")
     print("required clearance c_k (mm): " + ", ".join(f"{v:.2f}" for v in c_k))
     print("planned clearance of each anchor below the local annulus (mm): " + ", ".join(f"{v:.2f}" for v in planned))
@@ -269,7 +293,7 @@ def main():
              **{f"er{k}": ER[k] for k in range(N_ANCHOR)}, **{f"et{k}": ET[k] for k in range(N_ANCHOR)},
              **({"arm_t": float(dev["arm_t"]) * s, "arm_b": float(dev["arm_b"]) * s} if dev is not None and "arm_t" in dev else {}))   # measured arm section (02e 9b) x s
     T = np.eye(4); T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = e1, e2, n, c - z_shift * n          # device -> heart (final)
-    info = dict(id=a.id, device=a.device or "replica STL (frozen stage 0)",size_mm=size, note=note, scale=s, landing="anchor-referenced", clearance_mm=a.clearance, landing_rule=rule, anchor_required_clearance_mm=c_k.tolist(), anchor_depth_undeformed_mm=d_k.tolist(),z_shift_device_mm=z_shift,
+    info = dict(id=a.id, device=a.device or "replica STL (frozen stage 0)",size_mm=size, note=note, scale=s, landing="anchor-referenced" if a.capture is None else "capture (native leaflets)",capture=cap_note, clearance_mm=a.clearance, landing_rule=rule, anchor_required_clearance_mm=c_k.tolist(), anchor_depth_undeformed_mm=d_k.tolist(),z_shift_device_mm=z_shift,
                 ventricular_of_widest_band_mm=z_mid - z_shift, anchor_planned_clearance_mm=planned, anchor_angles_deg=angles,
                 oversizing_pct=100 * (size / plan["d_perim_mm"] - 1), expander_r_widest_mm=float(prof[:, 0].max()), sizing_phase=cfg.SIZING_PHASE,
                 axis_rule=a.axis, axis_offset_e1e2_mm=off.tolist(), crimp_cuff=crimp, crimp_cuff_plan=crimp_plan, anchor_start_shift_mm=shift, arm_r_mm=arm_r, ball_r_mm=ball_r,
