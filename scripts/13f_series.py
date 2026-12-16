@@ -34,7 +34,11 @@ def ugrid(P,conn,vtype,cell,point):
     ca=vtk.vtkCellArray()
     for c in conn:
         ca.InsertNextCell(len(c),[int(i) for i in c])
-    g.SetCells(vtype,ca)
+    if np.ndim(vtype)==0: g.SetCells(vtype,ca)
+    else:
+        ty=vtk.vtkUnsignedCharArray()
+        for v in vtype: ty.InsertNextValue(int(v))
+        g.SetCells(ty,ca)
     for data,arrs in ((g.GetCellData(), cell), (g.GetPointData(), point)):
         for nm,a in arrs.items():
             v=numpy_to_vtk(np.ascontiguousarray(a,dtype=np.float32),deep=True); v.SetName(nm); data.AddArray(v)
@@ -108,7 +112,7 @@ def main():
             C0 = AB[f"C{k}"] - sh * AB[f"er{k}"]; anc.append((C0, np.searchsorted(lab, np.arange(nid + 1, nid + 1 + len(C0))))); nid += len(C0)
     g=nat.load(dep,name,Z) if nat.present(Z,info) else None
     if g is not None:
-        V0=nat.volume(g["P0"],g["W"]); Wv = g["W"][:, [0, 2, 1, 3, 5, 4]]; cpl = cp_lab >= nat.N0 if cp_lab is not None else None   # VTK wedge: base normal points away from the top
+        V0=nat.volume(g["P0"],g); cpl = cp_lab >= nat.N0 if cp_lab is not None else None
     col={k: [] for k in ["wall"] + list(parts) +(["anchors"] if anc else []) + (["leaflets"] if g is not None else [])}
     for f, tf in enumerate(t):
         U = Z["U"][f].astype(float)
@@ -133,8 +137,8 @@ def main():
             Ul=U[g["rows"]]; P=g["P0"]+Ul; point=dict(U=Ul,U_mag_mm=np.linalg.norm(Ul,axis=1))
             if cp_lab is not None:
                 cp = np.zeros(len(P)); cp[cp_lab[cpl] - nat.N0] = 1e3 * Z["cpress"][f][cpl]; point["CPRESS_kPa"] = cp
-            cell = dict(sector=g["sector"], v_mm=g["v_mm"], volume_ratio=nat.volume(P, g["W"]) / V0)
-            write(ugrid(P, Wv, vtk.VTK_WEDGE, cell, point), out / f"leaflets_{f:04d}.vtu"); col["leaflets"].append((tf, f"leaflets_{f:04d}.vtu"))
+            cell = dict(sector=g["sector"], v_mm=g["v_mm"], volume_ratio=nat.volume(P, g) / V0)
+            write(ugrid(P, g["cells"],g["types"], cell, point), out / f"leaflets_{f:04d}.vtu"); col["leaflets"].append((tf, f"leaflets_{f:04d}.vtu"))
     for k, items in col.items():
         pvd(out / f"{k}.pvd", items)
     print(f"{name}: {len(t)} frames -> {out} ({', '.join(f'{k}.pvd' for k in col)})")

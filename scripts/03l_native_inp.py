@@ -72,6 +72,15 @@ def block(L, head):
         j += 1
     return i + 1, j
 
+def zipper(a, b, X):
+    """triangles between two node columns a, b (hinge -> free edge), shorter diagonal first (--mesh arch)"""
+    T, i, j = [], 0, 0
+    while i < len(a) - 1 or j < len(b) - 1:
+        if i == len(a) - 1 or (j < len(b) - 1 and np.linalg.norm(X[a[i]] - X[b[j + 1]]) < np.linalg.norm(X[a[i + 1]] - X[b[j]])):
+            T.append((a[i], b[j], b[j + 1])); j += 1
+        else:
+            T.append((a[i], b[j], a[i + 1])); i += 1
+    return T
 
 def main():
     ap = argparse.ArgumentParser()
@@ -86,6 +95,9 @@ def main():
     ap.add_argument("--place", default="hook", choices=("hook", "device"), help="hook: leaflets hang inside the anchor hooks (between inner leg and outer arm, "
                     "anchors grasp the leaflets first); device: around the crimped device (rL = envelope + t/2 + gap)")
     ap.add_argument("--penalty", type=float, default=10.0, help="penalty scale factor of the leaflet contact pairs only (general contact SCALE FACTORS); 1 = Abaqus default")
+    ap.add_argument("--mesh", default="grid", choices=("grid", "arch"), help="grid: structured columns, neighbouring columns differ by <= 1 node (free-edge slope <= 45 deg; C3D8 + C3D6; "
+                    "the semilunar arch becomes a tent). arch: nodes every h on each column up to the EXACT free-edge height, triangle strips between the columns (smooth "
+                    "semilunar arch; C3D6 wedges only, as the first trial)")
     ap.add_argument("--trim", default="local", choices=("local", "uniform", "none"), help="free edge vs the anchors: local = each column stops before "
                     "an anchor (notches); uniform = ONE height factor for all three leaflets (idealised shape kept) so that no column reaches an anchor; "
                     "none = full literature heights, anchors ignored (wall caps kept)")
@@ -210,14 +222,21 @@ def main():
     # so the mid-surface is a quad grid (C3D8 hexes) with ONE triangle (C3D6 wedge) where the free edge steps: no slivers at notches / commissures
     nn = np.maximum(np.floor(fe / h + 1e-6).astype(int) + 1, 2)                        # nodes per column incl. the hinge node; >= 2: one h strip even at the
                                                                                        # commissures, so no hinge node is left without an element (NaN normal)
-    for _ in range(2):                                                                 # slope limit on a ring: n_j <= n_k + |j - k|
+    for _ in range(2 if a.mesh =="grid" else 0):                                                                 # slope limit on a ring: n_j <= n_k + |j - k|
         for j in list(range(1, N)) + [0]:
             nn[j] = min(nn[j], nn[j - 1] + 1)
         for j in list(range(N - 2, -1, -1)) + [N - 1]:
             nn[j] = min(nn[j], nn[(j + 1) % N] + 1)
     cols, X, V, Jc = [], [], [], []
     for j in range(N):                                                                 # pass 4: nodes every h along each column
-        v = h * np.arange(nn[j]); Pj = np.c_[[np.interp(v, Vs, PATH[j][:, d]) for d in range(3)]].T; Pj[0] = A[j]
+        if a.mesh=="grid":
+            v=h*np.arange(nn[j])
+        else:
+             # arch: the last node sits exactly on the free edge
+            hj = fe[j]; v = np.r_[np.arange(0, hj, h), hj] if hj > 1e-6 else np.r_[0.0]
+            if len(v) > 2 and v[-1] - v[-2] < 0.3 * h:
+                v = np.r_[v[:-2], v[-1]]
+        Pj = np.c_[[np.interp(v, Vs, PATH[j][:, d]) for d in range(3)]].T; Pj[0] = A[j]
         cols.append(list(range(len(X), len(X) + len(Pj)))); X.extend(Pj); V.extend(v); Jc.extend([j] * len(v))
     if (why != "").any():
         print("  capped columns (j, sector, theta, r_hinge, z_hinge, semilunar h, cap, reason):")
@@ -225,14 +244,20 @@ def main():
             print(f"    {j:4d} {NAMES[sector[j]][:3]} {thA[j]:7.1f} {rA[j]:6.2f} {zA[j]:6.2f} {hs[j]:6.2f} {cap[j]:6.2f} {why[j]}")
     X, V, Jc = np.asarray(X), np.asarray(V), np.asarray(Jc)
     Quad, Tri = [], []
-    for j in range(N):                                                                 # column j -> j+1: quads where both have nodes, one triangle at a step
-        ca, cb = cols[j], cols[(j + 1) % N]; m = min(len(ca), len(cb))
-        Quad += [(ca[i], cb[i], cb[i + 1], ca[i + 1]) for i in range(m - 1)]
-        if len(ca) > m:
-            Tri.append((ca[m - 1], cb[m - 1], ca[m]))
-        elif len(cb) > m:
-            Tri.append((ca[m - 1], cb[m - 1], cb[m]))
+    if a.mesh=="grid":
+        for j in range(N):
+            ca, cb = cols[j], cols[(j + 1) % N]; m = min(len(ca), len(cb))
+            Quad += [(ca[i], cb[i], cb[i + 1], ca[i + 1]) for i in range(m - 1)]
+            if len(ca) > m:
+                Tri.append((ca[m - 1], cb[m - 1], ca[m]))
+            elif len(cb) > m:
+                Tri.append((ca[m - 1], cb[m - 1], cb[m]))
+    else:                                                                              # arch: triangle strips between neighbouring columns
+        Tri = sum((zipper(cols[j], cols[(j + 1) % N], X) for j in range(N)), [])
     Quad, Tri = np.array(Quad, np.int64).reshape(-1, 4), np.array(Tri, np.int64).reshape(-1, 3)
+    if a.mesh == "arch":                                                               # drop degenerate triangles
+        Tri = Tri[(Tri[:, 0] != Tri[:, 1]) & (Tri[:, 1] != Tri[:, 2]) & (Tri[:, 0] != Tri[:, 2])]
+        Tri = Tri[0.5 * np.linalg.norm(np.cross(X[Tri[:, 1]] - X[Tri[:, 0]], X[Tri[:, 2]] - X[Tri[:, 0]]), axis=1) > 1e-6]
     Fall = [tuple(q) for q in Quad] + [tuple(r) for r in Tri]                          # every face (corner lists)
     ang, edge, area = [], [], []
     for f_ in Fall:
@@ -285,7 +310,8 @@ def main():
     vol = np.r_[hexvol(Quad), wedgevol(Tri) if len(Tri) else np.zeros(0)]
     blk = ["** ---------------- NATIVE LEAFLETS (03l): one layer through t, C3D8 hexes (structured columns) + C3D6 wedges at free-edge steps, hinge tied to WALL_INNER, contact from RELEASE on",
            "*NODE, NSET=LEAF_N"] + [f"{i}, {x:.6f}, {y:.6f}, {z:.6f}" for i, (x, y, z) in zip(np.r_[nid_b, nid_t], np.r_[Xb, Xt])]
-    blk += ["*ELEMENT, TYPE=C3D8, ELSET=LEAF"] + [f"{e}, " + ", ".join(str(x) for x in np.r_[nid_b[q], nid_t[q]]) for e, q in zip(eidH, Quad)]
+    if len(Quad):
+        blk+=["*ELEMENT, TYPE=C3D8, ELSET=LEAF"] + [f"{e}, " + ", ".join(str(x) for x in np.r_[nid_b[q], nid_t[q]]) for e, q in zip(eidH, Quad)]
     if len(Tri):
         blk += ["*ELEMENT, TYPE=C3D6, ELSET=LEAF"] + [f"{e}, " + ", ".join(str(x) for x in np.r_[nid_b[q], nid_t[q]]) for e, q in zip(eidW, Tri)]
     eid = np.r_[eidH, eidW]
@@ -351,7 +377,7 @@ def main():
     (d2 / f"{name2}.inp").write_text("\n".join(out) + "\n")
 
     # ---- info, preview, QC
-    nat = dict(script="03l_native_inp.py", thickness_mm=t, element="C3D8 hexes + C3D6 wedges at free-edge steps (one layer)", h_mm=h, n_mid_nodes=int(len(X)), n_elements=int(len(Quad) + len(Tri)), n_hex=int(len(Quad)), n_wedge_steps=int(len(Tri)), penalty_scale_leaflet_pairs=a.penalty, bend_ratio=a.bend_ratio, bend_min_mm=a.bend_min, anchor_contact=a.anchor_contact, node0=N0 + 1,
+    nat = dict(script="03l_native_inp.py", thickness_mm=t, element="C3D8 hexes + C3D6 wedges at free-edge steps (one layer)"if  a.mesh=="grid" else "C3D6 wedges (one layer, triangle strips between columns)",mesh=a.mesh, h_mm=h, n_mid_nodes=int(len(X)), n_elements=int(len(Quad) + len(Tri)), n_hex=int(len(Quad)), n_wedge_steps=int(len(Tri)), penalty_scale_leaflet_pairs=a.penalty, bend_ratio=a.bend_ratio, bend_min_mm=a.bend_min, anchor_contact=a.anchor_contact, node0=N0 + 1,
                names=list(NAMES), base_fraction=NATIVE_FRAC, H_ref_mm=NATIVE_H_REF, P_ref_mm=NATIVE_P_REF, scale=a.scale, scale_factor=round(sc, 4),
                H_mm={k: round(v, 2) for k, v in H.items()}, hinge_perimeter_mm=round(float(per), 2), base_mm={k: round(per * NATIVE_FRAC[k], 2) for k in NAMES},
                AS_deg=round(th_AS, 1), walk="AS->IVC " + ("+" if sgn > 0 else "-"), r_crimped_envelope_mm=round(r_env, 2), rL_mm=round(rL, 2), place=a.place, r_hook_mm=(round(r_hook, 2) if arms else None), lam=lam, r0_mm=round(r0, 2),

@@ -97,14 +97,14 @@ def main():
         add("skin", "area ratio end / start min / p1 / p50 / p99", f"{r.min():.3f} / {np.percentile(r, 1):.2f} / {np.median(r):.2f} / {np.percentile(r, 99):.2f}", "", "min > 0.05 (no collapsed quad)",
             "PASS" if r.min() > 0.05 else "FLAG")
 
-    #native leaflets C3D6 wedges
+    #native leaflets: C3D8 hexes + C3D6 wedges
     if nat.present(Z,info):
-        g=nat.load(dep,name,Z);V0=nat.volume(g["P0"],g["W"]); amin,ratio=nat.triangle(g["P0"], g["W"]); Fq = nat.frames(Z, g)
-        add("leaflets","undeformed: wedges | volume min | negative volumes",f"{len(g['W']):,} | {V0.min():.4f} mm3 | {int((V0 <= 0).sum())}", "", "negative = 0", "PASS" if (V0 > 0).all() else "FLAG")
+        g=nat.load(dep,name,Z); V0=nat.volume(g["P0"],g); amin,ratio=nat.bottom_quality(g["P0"],g); Fq=nat.frames(Z,g)
+        add("leaflets","undeformed: elements (hex + wedge) | volume min | negative volumes",f"{g['n']:,} ({len(g['idx'].get(12,[])):,} + {len(g['idx'].get(13,[])):,}) | {V0.min():.4f} mm3 | {int((V0 <= 0).sum())}", "", "negative = 0", "PASS" if (V0 > 0).all() else "FLAG")
         add("leaflets", "undeformed: face angle min / p1 | edge ratio p99 / max", f"{amin.min():.1f} / {np.percentile(amin, 1):.1f} deg | {np.percentile(ratio, 99):.2f} / {ratio.max():.2f}", "", "reported")
         add("leaflets", "worst frame of the run: inverted wedges | volume ratio min", f"{int(Fq[:, 2].max())} | {Fq[:, 0].min():.2f}", "", "= 0 | > 0.2", "PASS" if (Fq[:, 2].max() == 0 and Fq[:, 0].min() > nat.J_MIN) else "FLAG")
         add("leaflets", "end of hold: inverted | ratio min / p1 | below 0.2", f"{int(Fq[-1, 2])} | {Fq[-1, 0]:.2f} / {Fq[-1, 1]:.2f} | {int(Fq[-1, 3])}", "", "inverted = 0", "PASS" if Fq[-1, 2] == 0 else "FLAG")
-        
+
     flags = [f"{r_['part']}: {r_['check']}" for r_ in rows if r_["verdict"] == "FLAG"]
     shown = [r_ for r_ in rows if r_["verdict"] != "INFO"]                      # the picture: gated rows only (everything is in the json)
 
