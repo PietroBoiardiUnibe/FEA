@@ -15,7 +15,8 @@ device-wall contact), except:
      - SHAPE: each column leaves the hinge inward, r(x) = rL + (r_hinge - rL)(1 - sin(pi x / 2)) over the axial depth
        D = max(--bend_min, --bend_ratio x |r_hinge - rL|), then runs along the device axis at rL. --bend_ratio < 1 = flatter, closed
        systolic-like sheet near the annular plane. Where the wall bulges in (septum) the column is pushed inward (t/2 + WALL_CLEAR from the
-       wall, never closer than t/2 + MIN_GAP to the crimped envelope).
+       wall, never closer than t/2 + MIN_GAP to the crimped frame (leaflet inside the room) or to the room skin (room < t)): no wall caps,
+       so every leaflet keeps its full semilunar outline.
      - PLACEMENT: --place device -> rL = crimped device envelope (lam r0 + CRIMP_BULGE + room_new) + t/2 + gap (leaflets closed onto the
        crimped device); --place hook -> rL = middle of the anchor hook U at the root level (median over the anchors).
      - TRIM vs the anchors (final 02b pose, a priori): --trim local = each column stops CAP_MARGIN before an anchor arm/ball or the frame
@@ -162,7 +163,8 @@ def main():
         LEG = np.concatenate(LEG); r_hook = float(np.median(rck)); w_leg = arm_r + t / 2 + ANCHOR_CLEAR
         if a.place == "hook":
             rL = r_hook                                                                # columns hang in the middle of the hooks
-    dv = 0.05; Vs = np.arange(0, max(H.values()) + 2.0, dv); nv = len(Vs); xs = np.linspace(0, 1, 401); r_lo = r_env + t / 2 + MIN_GAP
+    dv = 0.05; Vs = np.arange(0, max(H.values()) + 2.0, dv); nv = len(Vs); xs = np.linspace(0, 1, 401); r_frame=lam*r0 + CRIMP_BULGE
+    r_lo=(r_frame if in_room else r_env) + t/2 + MIN_GAP
     ct, st = np.cos(np.radians(thA)), np.sin(np.radians(thA)); ER = ct[:, None, None] * e1 + st[:, None, None] * e2
     wn = wall.compute_normals(auto_orient_normals=False, consistent_normals=True, point_normals=False, cell_normals=True)
     sd = lambda P_: np.asarray(pv.PolyData(P_.reshape(-1, 3)).compute_implicit_distance(wn)["implicit_distance"]).reshape(N, nv)
@@ -271,7 +273,7 @@ def main():
     if arms:
         dmin["anchor"] = float((seg_dist(X[V > 0], SA, SB) - arm_r).min()) - t / 2; dmin["ball"] = float((np.linalg.norm(X[V > 0][:, None] - BC[None], axis=2).min(1) - ball_r).min()) - t / 2
     mw = V > V_EXCL; dmin["wall"] = float(np.abs(np.asarray(pv.PolyData(X[mw]).compute_implicit_distance(wall)["implicit_distance"])).min()) - t / 2 if mw.any() else None
-    dmin["crimped_envelope"] = float(cyl(X[V > 0], o, n_ax, e1)[0].min() - r_env) - t / 2
+    dmin["crimped_envelope"]=float(cyl(X[V>0],o,n_ax,e1)[0].min() - (r_frame if in_room else r_env)) - t/2 #frame if inside the room
 
     # ---- room skin moved inward by room_old - room_new
     i0,i1=block(L,"*NODE, NSET=DSKIN_N")
