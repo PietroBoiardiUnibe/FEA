@@ -79,7 +79,7 @@ def main():
     #----header, identity model size and verdict
     bc="Force BC: plate crimp + superelastic self-expansion recoil" if fb else "STAGE-0 BC prescribed displacement: envelope driven to the nominal shape"
     idl=(f"{bc}| {dev['device']} {dev['size_mm']} mm (s {dev['scale']:g})" + (f",{fb['mesh']}, crimp ratio {fb['lam']:.2f}" if fb else "")
-         +f", landing c {dev['clearance_mm']:g} mm | Wall L3 C3D10M {mat.get('name','?')} ({mat.get('model', '?')}), supports k x{sup.get('k_scale', 1.0):g}, "
+         +f", landing {('c %g mm' % dev['clearance_mm']) if dev.get('clearance_mm') is not None else 'capture'} | Wall L3 C3D10M {mat.get('name','?')} ({mat.get('model', '?')}), supports k x{sup.get('k_scale', 1.0):g}, "
            f"frame-wall mu {fb.get('mu_wall', info.get('friction', 0.0)):g}, hard contact, anchors E_eff {info.get('anchor_model', {}).get('E_eff_MPa', float('nan')):.0f} MPa")
     size=row(R,"Abaqus problem size"); var=val(R,"Abaqus variables")
     size_txt = (lambda e, n_: f"model: {e.strip()} elements, {n_.strip()} nodes (user + internal), {var:,.0f} variables (DoF)")(*size["value"].split("|")) if size and var else ""

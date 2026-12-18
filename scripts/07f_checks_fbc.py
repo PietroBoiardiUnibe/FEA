@@ -186,9 +186,14 @@ def device_checks(Z,info,o,ez):
     v=x1-o; v=v-np.outer(v@ez,ez); xy=v[band]; ev=np.linalg.eigvalsh(np.cov((xy - xy.mean(0)).T))[1:]      # in-plane vectors (3D): drop the zero eigenvalue along ez
     add("QoI", "frame eccentricity, end of hold (1 - b/a, widest band)", 100 * (1 - np.sqrt(ev[0] / ev[1])), "%", "", "INFO", "Penta 2025 CT (EVOQUE, end-systole): overall frame eccentricity 33.2 % (25-45 %), definition not stated: plausibility only")
     if "drp" in Z.files and len(Z["drp"]):
-        n = int(Z["drp"][0]); u1, u2 = hist(Z, f"hist_n{n}_U1"), hist(Z, f"hist_n{n}_U2")
-        if u1 is not None and u2 is not None:
-            add("QoI", "self-centring: in-plane shift of the delivery node, end", float(np.hypot(u1[-1, 1], u2[-1, 1])), "mm", "", "INFO", "U1-U2 of DRP are free")
+        n = int(Z["drp"][0]); u = [hist(Z, f"hist_n{n}_U{i}") for i in (1, 2, 3)]
+        if u[0] is not None and u[1] is not None:
+            U = np.array([x[-1, 1] if x is not None else 0.0 for x in u])
+            if "pullback" in info:                                    # capture decks: the DRP also carries the prescribed pull-back d_stop
+                e = np.array(info["pullback"]["d_stop_mm"]); s = float(np.linalg.norm(U - (U @ e) / (e @ e) * e)); note = "free DRP motion, prescribed pull-back removed"
+            else:
+                s = float(np.hypot(U[0], U[1])); note = "U1-U2 of DRP are free"
+            add("QoI", "self-centring: in-plane shift of the delivery node, end", s, "mm", "", "INFO", note)
     if "RF_rp" in Z.files and Z["RF_rp"].shape[1]:
         rf=np.linalg.norm(Z["RF_rp"],axis=2).sum(1); add("QoI","crimp force (sum |RF| plates), peak", rf.max(), "N", "", "INFO", "radial reaction on the 12 plates (RRF branch)")
 
@@ -315,7 +320,7 @@ def native_checks(Z,info,dep,name,W):
     if not nat.present(Z, info):
         return
     g = nat.load(dep, name, Z); M = nat.monitor(Z, dep, name, g, W.get("release", (0.0, 0.0))[0]); te = W["hold"][1] if "hold" in W else float(Z["times"][-1])
-    add("leaflets", "wedge mesh: inverted wedges, peak in the run | end of hold", f"{M['inverted_peak']} | {M['inverted_end']}", "n", "= 0 at the end", ok(M["inverted_end"] == 0), f"{len(g['W']):,} C3D6 wedges; V <= 0 = folded wedge")
+    add("leaflets", "wedge mesh: inverted wedges, peak in the run | end of hold", f"{M['inverted_peak']} | {M['inverted_end']}", "n", "= 0 at the end", ok(M["inverted_end"] == 0), f"{g['n']:,} elements ({len(g['idx'].get(12, [])):,} C3D8 + {len(g['idx'].get(13, [])):,} C3D6); V <= 0 = folded element")
     add("leaflets", "wedge volume ratio V/V0 end of hold: min | p1 | wedges below 0.2", f"{M['J_min_end']:.2f} | {M['J_p1_end']:.2f} | {M['crushed_end']}", "", f"min > {nat.J_MIN:g}", ok(M["J_min_end"] > nat.J_MIN), "crushed wedge (same gate as the wall tets)")
     ke, ie, ae = (hist(Z, f"hist_LEAF_{k}") for k in ("ALLKE", "ALLIE", "ALLAE"))
     if ke is not None and ie is not None:

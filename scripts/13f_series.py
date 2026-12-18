@@ -3,11 +3,14 @@ ParaView time series animations of ONE run (stage o or force BC): every part, ev
 
 Usage: python 13f_series.py --id SYN_0001 --level L3 --tag cen_hard_ramp0.2_fbc_ct [--npz path]
 Reads : deploy_<level>_<tag>/<name>.inp (exact wall C3D10M mesh), <name>_results.npz (05f), <name>_info.json
-Writes: deploy_<level>_<tag>/post/paraview/  wall.pvd, frame.pvd, skin.pvd (+ skirt.pvd), anchors.pvd  (+ the per-frame .vtu/.vtp files)
+Writes: deploy_<level>_<tag>/post/paraview/  wall.pvd, frame.pvd, skin.pvd (+ skirt.pvd, fabric.pvd), anchors.pvd  (+ the per-frame .vtu/.vtp files)
         Open all .pvd files in ParaView together: one time slider plays the whole deployment.
 
 Wall   point data: U (mm, vector), U_mag_mm, CPRESS_kPa (contact pressure) | cell data (last element-output frame <= t): LE_maxP_pct, VM_kPa, SED_kPa, J
 Frame  point data: U, U_mag_mm | cell data: LE_maxP_pct (max principal log strain), Mises_MPa, transformed (1 if LE > sL_S / E_A)
+       + hourglass_mJ (ELASE: artificial strain energy of the hex, mJ = N mm; where the hourglass energy of the frame sits)
+Fabric (03s decks): the PET fabric sheets (fabric_t0.vtp quads, node labels from info["fabric"]["node_label0"]) moved with U; point data U, U_mag_mm, sheet
+       (0 outer skirt, 1 inner skirt, 2 atrial join, 3 ventricular join)
 Skin / skirt point data: U, U_mag_mm.  Anchors: tubes (arm radius) + balls along the deformed beam centre lines (as 15).
 Stage-0 runs (no frame): envelope.pvd = the driven device envelope (03 cuff.vtp, node labels 2,000,001 ...), so both BCs show their device side.
 """
@@ -99,6 +102,11 @@ def main():
     for nm, key in (("frame", "frame"), ("skin", "skin"), ("skirt", "skirt")):
         if f"{key}_conn" in Z.files:
             parts[nm] = part_rows(lab, Z[f"{key}_conn"])
+    fv=dep/"fabric_t0.vtp"
+    if "fabric" in info and fv.exists():# 03s fabric: quads of fabric_t0.vtp; point i = node node_label0 + i
+        F0 = pv.read(fv); parts["fabric"] = (np.searchsorted(lab, int(info["fabric"]["node_label0"]) + np.arange(F0.n_points)), F0.faces.reshape(-1, 5)[:, 1:])
+        assert np.array_equal(lab[parts["fabric"][0]], int(info["fabric"]["node_label0"])+ np.arange(F0.n_points)), "fabric node labels missing in the results"
+
     if "frame" not in parts and info.get("expander_node0") and Path(info.get("device", "")).exists():       # stage 0: the driven envelope
         env = pv.read(info["device"]); parts["envelope"] = (np.searchsorted(lab, info["expander_node0"] + 1 + np.arange(env.n_points)), env.faces.reshape(-1, 5)[:, 1:])
     if "frame" in parts and "dev_times" in Z.files:
@@ -130,7 +138,9 @@ def main():
             if nm == "frame" and "dev_times" in Z.files:
                 kd = int(np.argmin(np.abs(Z["dev_times"] - tf))); le = Z["frame_LEmax"][kd][fmap]
                 cell = dict(LE_maxP_pct=100 * le, Mises_MPa=Z["frame_Smises"][kd][fmap], transformed=(le > LE_START).astype(float))
-            write(ugrid(P0 + Up, loc, vt, cell, dict(U=Up, U_mag_mm=np.linalg.norm(Up, axis=1))), out / f"{nm}_{f:04d}.vtu"); col[nm].append((tf, f"{nm}_{f:04d}.vtu"))
+                cell |= dict(hourglass_mJ=Z["frame_ELASE"][kd][fmap]) if "frame_ELASE" in Z.files else {}
+            point = dict(U=Up, U_mag_mm=np.linalg.norm(Up, axis=1)) | (dict(sheet=F0.point_data["sheet"].astype(float)) if nm == "fabric" else {})
+            write(ugrid(P0 + Up, loc, vt, cell, point), out / f"{nm}_{f:04d}.vtu"); col[nm].append((tf, f"{nm}_{f:04d}.vtu"))
         if anc:
             write(anchor_polydata([C0 + U[i] for C0, i in anc], [AB[f"C{k}"] for k in range(len(anc))], float(AB["arm_r"]), float(AB["ball_r"]), t_arm, E_arm), out / f"anchors_{f:04d}.vtp"); col["anchors"].append((tf, f"anchors_{f:04d}.vtp"))
         if g is not None:

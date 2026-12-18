@@ -74,7 +74,7 @@ def main():
     add("model", "Abaqus distorted elements (.dat, datacheck)", "n/a" if dist != dist else dist, "n", "reported")
     add("model", "added mass at the first increment (.sta)", "n/a" if mass != mass else mass, "%", "reported")
     if fb:
-        add("model","model nodes", fb["model_nodes_approx"], "n", f"< {cfg.MAX_NODES}", "PASS" if fb["model_nodes_approx"] < cfg.MAX_NODES else "FLAG")
+        add("model", "model nodes (results file)", len(lab), "n", f"< {cfg.MAX_NODES}", "PASS" if len(lab) < cfg.MAX_NODES else "FLAG")
 
     # frame
     SJ={}

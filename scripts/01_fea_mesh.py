@@ -82,12 +82,25 @@ def remesh_zone(P,F,ann_tree,R,edge):
                                             checksurfdist=True, maxsurfdist=pymeshlab.PureValue(0.1*edge))
     m=ms.current_mesh(); return m.vertex_matrix().astype(float), m.face_matrix()
 
+def coarsen_far(P,F,ann_tree,R,f,outer=False,edge=None):
+    """Node-cap guard script: faces farther than R mm from the annulus region (beyond every device-wall contact detected),
+     are coarsened by the edge factor : inner surface is decimated to 1/f^2 of its far faces, outer surface re-meshed to edge (selected faces only); the device zone is not touched"""
+    far=(~zone_faces(P,F,ann_tree,R)).astype(float)
+    ms=pymeshlab.MeshSet(); ms.add_mesh(pymeshlab.Mesh(vertex_matrix=P, face_matrix=F, f_scalar_array=far)); ms.compute_selection_by_condition_per_face(condselect="fq > 0.5")
+    if outer:
+        ms.meshing_isotropic_explicit_remeshing(iterations=10,targetlen=pymeshlab.PureValue(edge), featuredeg=180, selectedonly=True, checksurfdist=True, maxsurfdist=pymeshlab.PureValue(0.1*edge))
+    else:
+        ms.meshing_decimation_quadric_edge_collapse(targetfacenum= int(far.sum()/f**2),selected=True, preservenormal=True,planarquadric=True, qualitythr=0.5)
+    m=ms.current_mesh(); return m.vertex_matrix().astype(float), m.face_matrix()
+
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id",default="SYN_0001")
     ap.add_argument("--level", default="L3", choices=sorted(cfg.INNER_FACES))
     ap.add_argument("--fixed_faces",action="store_true",help="INNER_FACES as is, no size rule")
+    ap.add_argument("--far_coarsen",type=float,default=1.0, help="NODE-CAP GUARD: edge factor beyond --far_mm from the annulus (1 = off)")
+    ap.add_argument("--far_mm",type=float, default=30.0, help="guard radius (mm from the TV annulus); device-wall contact seen up to 26.2 mm (SYN_0001)")
     a=ap.parse_args()
 
     sys.path.append(str(cfg.SHAPE_SCRIPTS))   # 07a imports mesh_io from its own folder
@@ -119,14 +132,17 @@ def main():
           + (f"size rule: zone refined x {k_size:.3f} -> {zedge(P,F):.2f} mm" if k_size>1 else "no size refinement"))
     if zone:
         P,F=refine_zone(P_in,F_in, ann_tree,n_faces,cfg.ZONE_MM, zone)
+    if a.far_coarsen> 1:
+        P,F=coarsen_far(P,F,ann_tree,a.far_mm, a.far_coarsen); print(f"node-cap guard: inner faces beyond {a.far_mm:g} mm coarsened x {a.far_coarsen:g} -> {len(F):,} faces")
              
-
-
     #outer surface= inner surface offset by outward wall growth, remeshed to outer edge length
     mesh_io = load_module("mesh_io", cfg.SHAPE_SCRIPTS)
     polydata_from_arrays = mesh_io.polydata_from_arrays
     offset_P,offset_F=g.offset_surface(polydata_from_arrays(P,F),cfg.WALL_THICKNESS,cfg.OFFSET_SPACING, cfg.OFFSET_SIGMA)
     P_out,F_out=g.remesh(offset_P,offset_F,outer_edge)
+
+    if a.far_coarsen > 1:
+        P_out,F_out=coarsen_far(P_out,F_out,ann_tree,a.far_mm + cfg.WALL_THICKNESS, a.far_coarsen, outer=True, edge=outer_edge*a.far_coarsen)
     if zone:
         P_out,F_out=remesh_zone(P_out,F_out,ann_tree,cfg.ZONE_MM+cfg.WALL_THICKNESS, outer_edge/zone) #outer zone measured from inner annulus
         
